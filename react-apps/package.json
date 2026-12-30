@@ -1,0 +1,17 @@
+{
+  "name": "kidstvguard-react-apps",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "build:tv": "esbuild src/tv-client/main.jsx --bundle --minify --outfile=dist/tv-client/app.js --format=iife --loader:.jsx=jsx",
+    "build:phone": "esbuild src/phone-viewer/main.jsx --bundle --minify --outfile=dist/phone-viewer/app.js --format=iife --loader:.jsx=jsx",
+    "build": "npm run build:tv && npm run build:phone"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}

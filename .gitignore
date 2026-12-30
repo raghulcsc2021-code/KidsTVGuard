@@ -10,3 +10,6 @@
 .cxx
 *.keystore
 *.jks
+react-apps/node_modules/
+react-build/out/
+direct-build/out/
