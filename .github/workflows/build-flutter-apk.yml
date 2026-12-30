@@ -1,0 +1,45 @@
+name: Build Flutter APKs
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-flutter:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Flutter TV Client APK
+        working-directory: flutter_apps/tv_client
+        run: flutter build apk --release
+
+      - name: Build Flutter Phone Viewer APK
+        working-directory: flutter_apps/phone_viewer
+        run: flutter build apk --release
+
+      - name: Upload Flutter TV Client APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kidstvguard-flutter-tv-client-apk
+          path: flutter_apps/tv_client/build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Upload Flutter Phone Viewer APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kidstvguard-flutter-phone-viewer-apk
+          path: flutter_apps/phone_viewer/build/app/outputs/flutter-apk/app-release.apk
