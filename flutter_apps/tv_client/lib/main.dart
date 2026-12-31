@@ -46,6 +46,9 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
 
   StreamSubscription<dynamic>? _eventSub;
   String _ipAddress = '0.0.0.0';
+  String _publicIp = '';
+  bool _upnpMapped = false;
+  String _portForwardStatus = 'UPnP Port Forward: idle';
   String _pairingCode = '';
   bool _running = false;
   bool _casting = false;
@@ -131,6 +134,13 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         _eyeStrainRisk = (data['eyeStrainRisk'] as String?) ?? 'LOW';
         _aiSummary = (data['summary'] as String?) ?? _aiSummary;
         _parentMessage = (data['message'] as String?) ?? _parentMessage;
+        _publicIp = (data['publicIp'] as String?) ?? _publicIp;
+        _upnpMapped = (data['upnpMapped'] as bool?) ?? _upnpMapped;
+        _portForwardStatus = (data['portForwardStatus'] as String?) ?? _portForwardStatus;
+        final localIp = data['localIp'] as String?;
+        if (localIp != null && localIp.isNotEmpty && localIp != '0.0.0.0') {
+          _ipAddress = localIp;
+        }
         final code = data['pairingCode'] as String?;
         if (code != null && code.isNotEmpty) {
           _pairingCode = code;
@@ -376,7 +386,19 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 6),
+                        Text(
+                          _publicIp.isNotEmpty
+                              ? 'Remote (Port-Forward): http://$_publicIp:$_port${_upnpMapped ? ' (UPnP OK)' : ''}'
+                              : _portForwardStatus,
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: _upnpMapped
+                                ? const Color(0xFF4ADE80)
+                                : const Color(0xFF94A3B8),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
                         Text(
                           _statusText,
                           style: TextStyle(
@@ -473,6 +495,25 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
                           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
                         ),
                       ),
+                      ElevatedButton.icon(
+                        onPressed: () => _castChannel.invokeMethod('requestBatteryUnrestricted'),
+                        icon: const Icon(Icons.battery_saver),
+                        label: const Text('Always-On Background'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF334155),
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                        ),
+                      ),
+                      if (_running)
+                        ElevatedButton.icon(
+                          onPressed: () => _castChannel.invokeMethod('refreshPortForward'),
+                          icon: const Icon(Icons.public),
+                          label: const Text('Refresh Port-Forward'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF0F766E),
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                          ),
+                        ),
                     ],
                   ),
                   if (_running) ...[

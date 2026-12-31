@@ -1,6 +1,7 @@
 package com.kidstvguard.flutter.tv_client
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -8,7 +9,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -33,6 +38,26 @@ class MainActivity : FlutterActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val json = intent?.getStringExtra(TvScreenCastService.EXTRA_JSON) ?: return
             eventSink?.success(json)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(TvScreenCastService.EXTRA_REQUEST_CAST, false) == true) {
+            isAttachOnly = TvScreenCastService.isServiceRunning
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
         }
     }
 
@@ -62,7 +87,7 @@ class MainActivity : FlutterActivity() {
 
                     "enableScreenCast" -> {
                         pendingStartResult = result
-                        isAttachOnly = true
+                        isAttachOnly = TvScreenCastService.isServiceRunning
                         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                         @Suppress("DEPRECATION")
                         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
@@ -73,6 +98,19 @@ class MainActivity : FlutterActivity() {
                             action = TvScreenCastService.ACTION_STOP
                         }
                         startService(stopIntent)
+                        result.success(true)
+                    }
+
+                    "refreshPortForward" -> {
+                        val pfIntent = Intent(this, TvScreenCastService::class.java).apply {
+                            action = TvScreenCastService.ACTION_REFRESH_PORT_FORWARD
+                        }
+                        startService(pfIntent)
+                        result.success(true)
+                    }
+
+                    "requestBatteryUnrestricted" -> {
+                        requestBatteryOptimizationExemption()
                         result.success(true)
                     }
 
@@ -118,6 +156,22 @@ class MainActivity : FlutterActivity() {
                     unregisterStatusReceiver()
                 }
             })
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                try {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {

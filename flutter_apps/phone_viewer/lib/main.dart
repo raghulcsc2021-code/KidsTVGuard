@@ -89,6 +89,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   int _dailyLimitMin = 120;
 
   String _deviceName = 'Android TV';
+  String _remoteUrl = '';
+  bool _upnpMapped = false;
+  String _portForwardStatus = '';
   String _eyeStrainRisk = 'LOW';
   String _quality = 'medium';
   String _aiSummary = 'Connect to TV to see live screen cast and AI safety insights.';
@@ -261,7 +264,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     if (!_connected || _streamPaused || _streamActive) return;
     _streamActive = true;
     final url = '$_baseUrl/stream';
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..autoUncompress = false;
     _streamClient = client;
 
     try {
@@ -397,6 +402,12 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
         _bedtimeEndHour = (data['bedtimeEndHour'] as num?)?.toInt() ?? _bedtimeEndHour;
         _dailyLimitMin = (data['dailyLimitMin'] as num?)?.toInt() ?? _dailyLimitMin;
         _aiSummary = (data['summary'] as String?) ?? _aiSummary;
+        final pubIp = (data['publicIp'] as String?) ?? '';
+        if (pubIp.isNotEmpty) {
+          _remoteUrl = 'http://$pubIp:8080';
+        }
+        _upnpMapped = (data['upnpMapped'] as bool?) ?? _upnpMapped;
+        _portForwardStatus = (data['portForwardStatus'] as String?) ?? _portForwardStatus;
       });
     } catch (_) {
       if (mounted && _reachabilityOk) {
@@ -715,6 +726,52 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                         ),
                       )
                       .toList(),
+                ),
+              ],
+              if (_remoteUrl.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    ActionChip(
+                      avatar: Icon(
+                        Icons.public,
+                        size: 16,
+                        color: _upnpMapped ? const Color(0xFF4ADE80) : const Color(0xFFFBBF24),
+                      ),
+                      label: Text(
+                        'Use Remote: $_remoteUrl',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      onPressed: () {
+                        _urlController.text = _remoteUrl;
+                        _connect();
+                      },
+                    ),
+                    if (_connected && !_castingOnTv)
+                      ActionChip(
+                        avatar: const Icon(Icons.cast, size: 16, color: Color(0xFF38BDF8)),
+                        label: const Text('Request TV Cast', style: TextStyle(fontSize: 12)),
+                        onPressed: () =>
+                            _sendCommand('action=request_cast', 'Requested screen cast on TV'),
+                      ),
+                  ],
+                ),
+              ] else if (_connected && !_castingOnTv) ...[
+                const SizedBox(height: 8),
+                ActionChip(
+                  avatar: const Icon(Icons.cast, size: 16, color: Color(0xFF38BDF8)),
+                  label: const Text('Request TV Cast', style: TextStyle(fontSize: 12)),
+                  onPressed: () =>
+                      _sendCommand('action=request_cast', 'Requested screen cast on TV'),
+                ),
+              ],
+              if (_portForwardStatus.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  _portForwardStatus,
+                  style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
                 ),
               ],
               const SizedBox(height: 10),

@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-flutter:
     runs-on: ubuntu-latest
@@ -32,14 +35,34 @@ jobs:
         working-directory: flutter_apps/phone_viewer
         run: flutter build apk --release
 
+      - name: Prepare direct APK files
+        run: |
+          mkdir -p dist_apks
+          cp flutter_apps/tv_client/build/app/outputs/flutter-apk/app-release.apk dist_apks/kidstvguard-flutter-tv-client.apk
+          cp flutter_apps/phone_viewer/build/app/outputs/flutter-apk/app-release.apk dist_apks/kidstvguard-flutter-phone-viewer.apk
+
+      - name: Publish direct APKs to GitHub Release (latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist_apks/kidstvguard-flutter-tv-client.apk dist_apks/kidstvguard-flutter-phone-viewer.apk --clobber
+          else
+            gh release create "$TAG" dist_apks/kidstvguard-flutter-tv-client.apk dist_apks/kidstvguard-flutter-phone-viewer.apk \
+              --title "KidsTVGuard Flutter APKs (Latest Signed Release)" \
+              --notes "Direct signed APK downloads (no ZIP)." \
+              --target "${{ github.sha }}"
+          fi
+
       - name: Upload Flutter TV Client APK
         uses: actions/upload-artifact@v4
         with:
           name: kidstvguard-flutter-tv-client-apk
-          path: flutter_apps/tv_client/build/app/outputs/flutter-apk/app-release.apk
+          path: dist_apks/kidstvguard-flutter-tv-client.apk
 
       - name: Upload Flutter Phone Viewer APK
         uses: actions/upload-artifact@v4
         with:
           name: kidstvguard-flutter-phone-viewer-apk
-          path: flutter_apps/phone_viewer/build/app/outputs/flutter-apk/app-release.apk
+          path: dist_apks/kidstvguard-flutter-phone-viewer.apk
