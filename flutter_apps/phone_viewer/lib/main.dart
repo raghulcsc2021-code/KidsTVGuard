@@ -569,8 +569,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       _connect();
       return;
     }
-    _showSnack('Syncing TV screen & audio...');
-    await _sendCommand('action=sync_cast', 'Sync Screen sent to TV', silent: true);
+    _showSnack('Requesting TV screen & audio cast...');
+    final action = _castingOnTv ? 'sync_cast' : 'request_cast';
+    await _sendCommand('action=$action', 'Cast request sent to TV', silent: true);
     _stopMjpegStream();
     _startMjpegStream();
     if (_audioEnabled) {
@@ -1932,9 +1933,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                                           right: 12,
                                           child: Center(
                                             child: _PhoneGlowButton(
-                                              icon: Icons.sync,
-                                              label: 'Sync TV Screen Now',
-                                              glowColor: const Color(0xFF22C55E),
+                                              icon: Icons.cast_connected,
+                                              label: 'Tap to Request TV Cast',
+                                              glowColor: const Color(0xFF0284C7),
                                               isActive: true,
                                               onPressed: _syncScreenCast,
                                             ),

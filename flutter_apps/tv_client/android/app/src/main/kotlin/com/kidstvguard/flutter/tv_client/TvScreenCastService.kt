@@ -1162,10 +1162,14 @@ class TvScreenCastService : Service() {
                 isLockedNow = false
                 lastParentMessage = "TV unlocked by parent."
             }
-            "request_cast" -> {
+            "request_cast", "sync_cast" -> {
                 if (!casting.get()) {
                     showCastPromptNotification()
                     bringLockScreenToFront(requestCast = true)
+                } else {
+                    synchronized(frameLock) {
+                        frameLock.notifyAll()
+                    }
                 }
             }
             "timer" -> {
