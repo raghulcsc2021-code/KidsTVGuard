@@ -12,15 +12,59 @@ void main() {
   runApp(const KidsTvGuardPhoneApp());
 }
 
-class KidsTvGuardPhoneApp extends StatelessWidget {
+class KidsTvGuardPhoneApp extends StatefulWidget {
   const KidsTvGuardPhoneApp({super.key});
+
+  @override
+  State<KidsTvGuardPhoneApp> createState() => _KidsTvGuardPhoneAppState();
+}
+
+class _KidsTvGuardPhoneAppState extends State<KidsTvGuardPhoneApp> {
+  static const MethodChannel _nativeChannel =
+      MethodChannel('com.kidstvguard.flutter.phone_viewer/native');
+  bool _isDark = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadTheme();
+  }
+
+  Future<void> _loadTheme() async {
+    try {
+      final saved = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'theme_mode'});
+      if (mounted && saved == 'light') {
+        setState(() => _isDark = false);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _toggleTheme() async {
+    final next = !_isDark;
+    setState(() => _isDark = next);
+    try {
+      await _nativeChannel.invokeMethod('savePref', {
+        'key': 'theme_mode',
+        'value': next ? 'dark' : 'light',
+      });
+    } catch (_) {}
+  }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'KidsTVGuard Parent',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(
+      themeMode: _isDark ? ThemeMode.dark : ThemeMode.light,
+      theme: ThemeData.light().copyWith(
+        scaffoldBackgroundColor: const Color(0xFFF1F5F9),
+        colorScheme: const ColorScheme.light(
+          primary: Color(0xFF0284C7),
+          secondary: Color(0xFF16A34A),
+          surface: Colors.white,
+        ),
+      ),
+      darkTheme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF060B18),
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFF38BDF8),
@@ -28,7 +72,7 @@ class KidsTvGuardPhoneApp extends StatelessWidget {
           surface: Color(0xFF111A2E),
         ),
       ),
-      home: const PhoneViewerHomePage(),
+      home: PhoneViewerHomePage(isDark: _isDark, onToggleTheme: _toggleTheme),
     );
   }
 }
@@ -40,6 +84,8 @@ class DiscoveredTv {
     required this.deviceName,
     required this.casting,
     required this.locked,
+    this.roomCode = '',
+    this.startedAtMs = 0,
   });
 
   final String ip;
@@ -47,12 +93,21 @@ class DiscoveredTv {
   final String deviceName;
   final bool casting;
   final bool locked;
+  final String roomCode;
+  final int startedAtMs;
 
   String get url => 'http://$ip:$port';
 }
 
 class PhoneViewerHomePage extends StatefulWidget {
-  const PhoneViewerHomePage({super.key});
+  const PhoneViewerHomePage({
+    super.key,
+    required this.isDark,
+    required this.onToggleTheme,
+  });
+
+  final bool isDark;
+  final VoidCallback onToggleTheme;
 
   @override
   State<PhoneViewerHomePage> createState() => _PhoneViewerHomePageState();
@@ -88,6 +143,8 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   bool _useRelayMode = false;
   bool _connected = false;
   bool _reachabilityOk = false;
+  bool _lastNotifiedOnline = false;
+  int _lastNotifiedStartedAtMs = 0;
   bool _scanning = false;
   bool _streamPaused = false;
   bool _audioEnabled = true;
@@ -97,11 +154,14 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   bool _locked = false;
   bool _bedtimeAlert = false;
   bool _nightFilter = false;
+  bool _autoEyeCare = true;
   bool _speakMessage = true;
   bool _mouseMode = false;
   bool _directTouchOnVideo = true;
   bool _floatingWindow = false;
   bool _audioStarted = false;
+  bool _rememberGeminiKey = true;
+  bool _listeningVoice = false;
   Offset _pipOffset = const Offset(16, 80);
 
   int _safetyScore = 100;
@@ -126,13 +186,15 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   String _eyeStrainRisk = 'LOW';
   String _quality = 'medium';
   String _aiSummary = 'Auto-scanning Wi-Fi for KidsTVGuard TV...';
+  String _aiRiskForecast = 'Healthy viewing pace';
+  String _aiRecommendation = 'Connect to TV for live AI insights';
   final List<String> _logs = <String>['Initializing KidsTVGuard Parent...'];
   final List<DiscoveredTv> _discoveredTvs = <DiscoveredTv>[];
 
   // Gemini Agent State
-  String _geminiModel = 'gemini-2.5-flash';
+  String _geminiModel = 'gemini-3.6-flash';
   bool _geminiBusy = false;
-  String _geminiReply = 'Save your Gemini API key above, then tap "Analyze" or ask a question.';
+  String _geminiReply = 'Save your Gemini 3.6 Flash API key, then tap Mic or Analyze.';
 
   DateTime? _lastFrameAt;
   DateTime _lastMouseSend = DateTime.fromMillisecondsSinceEpoch(0);
@@ -159,6 +221,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   }
 
   Future<void> _initStartup() async {
+    try {
+      await _nativeChannel.invokeMethod('requestPhonePermissions');
+    } catch (_) {}
     await _loadSavedPrefs();
     // Auto-discover and connect directly on open
     await _scanWifiForTvs(autoConnect: true);
@@ -170,10 +235,19 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   Future<void> _loadSavedPrefs() async {
     try {
       final savedKey = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'gemini_api_key'});
+      final savedModel = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'gemini_model'});
+      final remember = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'remember_gemini_key'});
       final savedUrl = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'last_tv_url'});
       final savedRoom = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'last_room_code'});
       if (!mounted) return;
-      if (savedKey != null && savedKey.isNotEmpty) {
+      final shouldRemember = remember != '0';
+      setState(() {
+        _rememberGeminiKey = shouldRemember;
+        if (savedModel != null && savedModel.isNotEmpty) {
+          _geminiModel = savedModel;
+        }
+      });
+      if (shouldRemember && savedKey != null && savedKey.isNotEmpty) {
         _geminiKeyController.text = savedKey;
       }
       if (savedUrl != null && savedUrl.isNotEmpty) {
@@ -313,6 +387,12 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
             final json = jsonDecode(text) as Map<String, dynamic>;
             if (json['app'] == 'KidsTVGuard') {
               final ip = dg.address.address;
+              final rc = (json['roomCode'] as String?) ?? '';
+              final startedAt = (json['startedAtMs'] as num?)?.toInt() ?? 0;
+              if (rc.isNotEmpty) {
+                _roomCodeController.text = rc;
+                _savePref('last_room_code', rc);
+              }
               if (seenIps.add(ip) && mounted) {
                 setState(() {
                   _discoveredTvs.add(
@@ -322,6 +402,8 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                       deviceName: (json['deviceName'] as String?) ?? 'Android TV',
                       casting: (json['casting'] as bool?) ?? false,
                       locked: (json['locked'] as bool?) ?? false,
+                      roomCode: rc,
+                      startedAtMs: startedAt,
                     ),
                   );
                 });
@@ -342,8 +424,14 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
       if (!mounted) return;
       if (_discoveredTvs.isNotEmpty) {
-        _urlController.text = _discoveredTvs.first.url;
-        _addLog('Found ${_discoveredTvs.length} TV(s): ${_discoveredTvs.first.deviceName} (${_discoveredTvs.first.url})');
+        final first = _discoveredTvs.first;
+        _urlController.text = first.url;
+        if (first.roomCode.isNotEmpty) {
+          _roomCodeController.text = first.roomCode;
+          _savePref('last_room_code', first.roomCode);
+          _addLog('Auto-fetched Room Code: ${first.roomCode}');
+        }
+        _addLog('Found ${_discoveredTvs.length} TV(s): ${first.deviceName} (${first.url})');
         if (autoConnect) {
           _connect();
         }
@@ -650,12 +738,30 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     final sampleRate = (data['audioSampleRate'] as num?)?.toInt() ?? 24000;
     final ctrlPort = (data['controlPort'] as num?)?.toInt() ?? 8081;
     final room = (data['roomCode'] as String?) ?? '';
+    final startedAtMs = (data['startedAtMs'] as num?)?.toInt() ?? 0;
+    final devName = (data['deviceName'] as String?) ?? _deviceName;
     if (room.isNotEmpty) {
-      if (_roomCodeController.text.trim().isEmpty) {
+      if (_roomCodeController.text.trim() != room) {
         _roomCodeController.text = room;
       }
       _savePref('last_room_code', room);
     }
+
+    final shouldNotifyOnline = !_lastNotifiedOnline ||
+        (startedAtMs > 0 && startedAtMs != _lastNotifiedStartedAtMs);
+    if (shouldNotifyOnline) {
+      _lastNotifiedOnline = true;
+      _lastNotifiedStartedAtMs = startedAtMs;
+      final now = DateTime.now();
+      final ts = '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} '
+          '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
+      _addLog('TV ONLINE: $devName at $ts');
+      _nativeChannel.invokeMethod('notifyTvOnline', {
+        'title': '$devName is ON & Running',
+        'body': 'Detected active at $ts • Tap to monitor live.',
+      }).catchError((_) {});
+    }
+
     setState(() {
       _reachabilityOk = true;
       _controlPort = ctrlPort;
@@ -664,6 +770,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       _tvAudioActive = audioNow;
       _remoteControlReady = (data['remoteControlReady'] as bool?) ?? false;
       _nightFilter = (data['nightFilter'] as bool?) ?? false;
+      _autoEyeCare = (data['autoEyeCare'] as bool?) ?? _autoEyeCare;
       _locked = (data['locked'] as bool?) ?? false;
       _bedtimeAlert = (data['bedtimeAlert'] as bool?) ?? false;
       _safetyScore = (data['safetyScore'] as num?)?.toInt() ?? 100;
@@ -675,11 +782,13 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       _timerTotalSec = (data['timerTotalSec'] as num?)?.toInt() ?? 0;
       _eyeStrainRisk = (data['eyeStrainRisk'] as String?) ?? 'LOW';
       _quality = (data['quality'] as String?) ?? _quality;
-      _deviceName = (data['deviceName'] as String?) ?? _deviceName;
+      _deviceName = devName;
       _bedtimeStartHour = (data['bedtimeStartHour'] as num?)?.toInt() ?? _bedtimeStartHour;
       _bedtimeEndHour = (data['bedtimeEndHour'] as num?)?.toInt() ?? _bedtimeEndHour;
       _dailyLimitMin = (data['dailyLimitMin'] as num?)?.toInt() ?? _dailyLimitMin;
       _aiSummary = (data['summary'] as String?) ?? _aiSummary;
+      _aiRiskForecast = (data['aiRiskForecast'] as String?) ?? _aiRiskForecast;
+      _aiRecommendation = (data['aiRecommendation'] as String?) ?? _aiRecommendation;
       final pubIp = (data['publicIp'] as String?) ?? '';
       if (pubIp.isNotEmpty) {
         _remoteUrl = 'http://$pubIp:8080';
@@ -707,6 +816,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       _applyStatusMap(data);
     } catch (_) {
       if (mounted && _reachabilityOk) {
+        _lastNotifiedOnline = false;
         setState(() => _reachabilityOk = false);
       }
     } finally {
@@ -839,7 +949,10 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
             child: const Text('Cancel'),
           ),
           ElevatedButton.icon(
-            onPressed: () => Navigator.pop(ctx, true),
+            onPressed: () {
+              Navigator.pop(ctx, true);
+              _sendCommand('action=sleep', 'Sleep Screen sent to Android TV Box');
+            },
             icon: const Icon(Icons.bedtime),
             label: const Text('Sleep Screen'),
             style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFD97706)),
@@ -857,7 +970,74 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       ),
     );
     if (confirmed == true) {
-      // If user tapped Sleep Screen, check if power_off wasn't already sent
+      _addLog('Power action triggered by parent.');
+    }
+  }
+
+  Future<void> _startVoiceAiCommand() async {
+    if (_listeningVoice) return;
+    setState(() => _listeningVoice = true);
+    try {
+      final spoken = await _nativeChannel.invokeMethod<String>('startVoiceCommand') ?? '';
+      if (!mounted) return;
+      final clean = spoken.trim();
+      if (clean.isEmpty) {
+        _showSnack('No voice command detected');
+        return;
+      }
+      _geminiPromptController.text = clean;
+      final lower = clean.toLowerCase();
+      _addLog('Voice AI: "$clean"');
+
+      // Instant local command execution for zero-delay response
+      if (lower.contains('power off') || lower.contains('turn off tv') || lower.contains('shut down')) {
+        await _sendCommand('action=power_off', 'Voice: Power Off TV Box');
+      } else if (lower.contains('sleep')) {
+        await _sendCommand('action=sleep', 'Voice: Sleep Screen');
+      } else if (lower.contains('lock') || lower.contains('stop tv')) {
+        await _sendCommand('action=stop', 'Voice: TV Locked');
+      } else if (lower.contains('unlock') || lower.contains('resume tv') || lower.contains('start tv')) {
+        await _sendCommand('action=start', 'Voice: TV Unlocked');
+      } else if (lower.contains('sync') || lower.contains('cast screen')) {
+        await _syncScreenCast();
+      } else if (lower.contains('mute')) {
+        _sendZeroDelay('action=key&code=mute', logLabel: 'Voice: Mute');
+      } else if (lower.contains('volume up') || lower.contains('louder')) {
+        _sendZeroDelay('action=key&code=vol_up', logLabel: 'Voice: Volume Up');
+      } else if (lower.contains('volume down') || lower.contains('quieter')) {
+        _sendZeroDelay('action=key&code=vol_down', logLabel: 'Voice: Volume Down');
+      } else if (lower.contains('pause') || lower.contains('play')) {
+        _sendZeroDelay('action=key&code=play_pause', logLabel: 'Voice: Play/Pause');
+      } else if (lower.contains('home')) {
+        _sendZeroDelay('action=key&code=home', logLabel: 'Voice: Home');
+      } else if (lower.contains('back')) {
+        _sendZeroDelay('action=key&code=back', logLabel: 'Voice: Back');
+      } else if (lower.contains('night filter') || lower.contains('eye care')) {
+        final on = !lower.contains('off');
+        setState(() => _nightFilter = on);
+        await _sendCommand('action=night_filter&enabled=${on ? 1 : 0}', 'Voice: Night Filter ${on ? 'ON' : 'OFF'}');
+      } else if (lower.contains('clear timer') || lower.contains('cancel timer')) {
+        await _sendCommand('action=cancel_timer', 'Voice: Timer Cleared');
+      } else if (lower.contains('timer')) {
+        final match = RegExp(r'(\d+)').firstMatch(lower);
+        final mins = int.tryParse(match?.group(1) ?? '') ?? 15;
+        await _sendCommand('action=timer&minutes=$mins', 'Voice: ${mins}m Timer Set');
+      } else if (lower.startsWith('say ') || lower.startsWith('send message ') || lower.startsWith('tell kids ')) {
+        final msg = clean
+            .replaceFirst(RegExp(r'^(say|send message|tell kids)\s+', caseSensitive: false), '')
+            .trim();
+        if (msg.isNotEmpty) {
+          _sendMessageText(msg);
+        }
+      } else {
+        // Ask Gemini AI Agent directly for open-ended questions or screen analysis
+        await _askGemini(customPrompt: clean);
+      }
+      _showSnack('Executed: "$clean"');
+    } catch (e) {
+      if (mounted) _showSnack('Voice error: $e');
+    } finally {
+      if (mounted) setState(() => _listeningVoice = false);
     }
   }
 
@@ -884,7 +1064,12 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       _showSnack('Please enter your Gemini API key first');
       return;
     }
-    await _savePref('gemini_api_key', apiKey);
+    if (_rememberGeminiKey) {
+      await _savePref('gemini_api_key', apiKey);
+    } else {
+      await _savePref('gemini_api_key', '');
+    }
+    await _savePref('gemini_model', _geminiModel);
 
     setState(() {
       _geminiBusy = true;
@@ -1287,11 +1472,13 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
     return Scaffold(
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [Color(0xFF060B18), Color(0xFF0D1528), Color(0xFF091224)],
+            colors: widget.isDark
+                ? const [Color(0xFF060B18), Color(0xFF0D1528), Color(0xFF091224)]
+                : const [Color(0xFFF8FAFC), Color(0xFFE0F2FE), Color(0xFFF1F5F9)],
           ),
         ),
         child: SafeArea(
@@ -1318,37 +1505,68 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                               ),
                             ],
                           ),
-                          child: const Icon(Icons.shield_moon_outlined, color: Color(0xFF38BDF8), size: 24),
+                          child: const Icon(Icons.shield_moon_outlined, color: Color(0xFF38BDF8), size: 22),
                         ),
-                        const SizedBox(width: 10),
-                        const Expanded(
+                        const SizedBox(width: 8),
+                        Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                'KidsTVGuard Parent',
-                                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      'KidsTVGuard',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.bold,
+                                        color: widget.isDark ? Colors.white : const Color(0xFF0F172A),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  _PhoneOnlineLed(online: _reachabilityOk),
+                                ],
                               ),
                               Text(
-                                'Zero-Delay Cast & Audio • Mouse Pointer • Power Control',
-                                style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+                                _reachabilityOk ? 'ONLINE • Live Sync & AI Voice' : 'OFFLINE • Waiting for TV',
+                                style: TextStyle(
+                                  color: _reachabilityOk
+                                      ? const Color(0xFF22C55E)
+                                      : const Color(0xFFEF4444),
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ],
                           ),
                         ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _startVoiceAiCommand,
+                          icon: Icon(
+                            _listeningVoice ? Icons.mic : Icons.mic_none,
+                            color: _listeningVoice ? const Color(0xFF22C55E) : const Color(0xFF818CF8),
+                          ),
+                          tooltip: 'Voice AI Command',
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          onPressed: widget.onToggleTheme,
+                          icon: Icon(
+                            widget.isDark ? Icons.light_mode : Icons.dark_mode,
+                            color: widget.isDark ? const Color(0xFFFBBF24) : const Color(0xFF6366F1),
+                          ),
+                          tooltip: 'Switch Theme',
+                        ),
                         _PhoneGlowButton(
                           icon: Icons.power_settings_new,
-                          label: 'Power',
+                          label: 'Off',
                           glowColor: const Color(0xFFEF4444),
                           compact: true,
                           isActive: _connected,
                           onPressed: _connected ? _confirmPowerOffTv : null,
-                        ),
-                        const SizedBox(width: 6),
-                        IconButton(
-                          onPressed: _connected ? _showSettingsDialog : null,
-                          icon: const Icon(Icons.tune),
-                          tooltip: 'Bedtime & Limits',
                         ),
                       ],
                     ),
@@ -1785,67 +2003,141 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                             ),
                           ],
                           const SizedBox(height: 10),
-                          LayoutBuilder(
-                            builder: (ctx, box) {
-                              final padSize = Size(box.maxWidth, 120);
-                              return GestureDetector(
-                                onTap: () => _sendZeroDelay(
-                                  _mouseMode ? 'action=mouse_click' : 'action=touch&x=0.5&y=0.5',
+                          Row(
+                            children: [
+                              Expanded(
+                                child: LayoutBuilder(
+                                  builder: (ctx, box) {
+                                    final padSize = Size(box.maxWidth, 120);
+                                    return GestureDetector(
+                                      onTap: () => _sendZeroDelay(
+                                        _mouseMode ? 'action=mouse_click' : 'action=touch&x=0.5&y=0.5',
+                                      ),
+                                      onPanUpdate: _mouseMode ? (d) => _handleMousePanUpdate(d, padSize) : null,
+                                      onVerticalDragEnd: !_mouseMode
+                                          ? (d) {
+                                              final v = d.primaryVelocity ?? 0;
+                                              if (v < -180) {
+                                                _sendZeroDelay('action=swipe&x1=0.5&y1=0.75&x2=0.5&y2=0.25');
+                                              } else if (v > 180) {
+                                                _sendZeroDelay('action=swipe&x1=0.5&y1=0.25&x2=0.5&y2=0.75');
+                                              }
+                                            }
+                                          : null,
+                                      onHorizontalDragEnd: !_mouseMode
+                                          ? (d) {
+                                              final v = d.primaryVelocity ?? 0;
+                                              if (v < -180) {
+                                                _sendZeroDelay('action=swipe&x1=0.8&y1=0.5&x2=0.2&y2=0.5');
+                                              } else if (v > 180) {
+                                                _sendZeroDelay('action=swipe&x1=0.2&y1=0.5&x2=0.8&y2=0.5');
+                                              }
+                                            }
+                                          : null,
+                                      child: Container(
+                                        width: double.infinity,
+                                        height: 120,
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF091020),
+                                          borderRadius: BorderRadius.circular(12),
+                                          border: Border.all(
+                                            color: _mouseMode ? const Color(0xFF38BDF8) : const Color(0xFF334155),
+                                            width: _mouseMode ? 1.8 : 1.0,
+                                          ),
+                                        ),
+                                        child: Center(
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                _mouseMode ? Icons.mouse : Icons.touch_app,
+                                                color: const Color(0xFF38BDF8),
+                                                size: 28,
+                                              ),
+                                              const SizedBox(height: 6),
+                                              Text(
+                                                _mouseMode
+                                                    ? 'Slide for Mouse Pointer • Tap to Click'
+                                                    : 'Swipe / Drag • Tap to Select',
+                                                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5),
+                                                textAlign: TextAlign.center,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
                                 ),
-                                onPanUpdate: _mouseMode ? (d) => _handleMousePanUpdate(d, padSize) : null,
-                                onVerticalDragEnd: !_mouseMode
-                                    ? (d) {
-                                        final v = d.primaryVelocity ?? 0;
-                                        if (v < -180) {
-                                          _sendZeroDelay('action=swipe&x1=0.5&y1=0.75&x2=0.5&y2=0.25');
-                                        } else if (v > 180) {
-                                          _sendZeroDelay('action=swipe&x1=0.5&y1=0.25&x2=0.5&y2=0.75');
-                                        }
-                                      }
-                                    : null,
-                                onHorizontalDragEnd: !_mouseMode
-                                    ? (d) {
-                                        final v = d.primaryVelocity ?? 0;
-                                        if (v < -180) {
-                                          _sendZeroDelay('action=swipe&x1=0.8&y1=0.5&x2=0.2&y2=0.5');
-                                        } else if (v > 180) {
-                                          _sendZeroDelay('action=swipe&x1=0.2&y1=0.5&x2=0.8&y2=0.5');
-                                        }
-                                      }
-                                    : null,
+                              ),
+                              const SizedBox(width: 8),
+                              // Dedicated Scroll Wheel Strip (works in BOTH Mouse & Touch modes)
+                              GestureDetector(
+                                onVerticalDragEnd: (d) {
+                                  final v = d.primaryVelocity ?? 0;
+                                  if (v < -60) {
+                                    _sendZeroDelay('action=swipe&x1=0.5&y1=0.78&x2=0.5&y2=0.22');
+                                  } else if (v > 60) {
+                                    _sendZeroDelay('action=swipe&x1=0.5&y1=0.22&x2=0.5&y2=0.78');
+                                  }
+                                },
                                 child: Container(
-                                  width: double.infinity,
+                                  width: 54,
                                   height: 120,
                                   decoration: BoxDecoration(
                                     color: const Color(0xFF091020),
                                     borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                      color: _mouseMode ? const Color(0xFF38BDF8) : const Color(0xFF334155),
-                                      width: _mouseMode ? 1.8 : 1.0,
-                                    ),
+                                    border: Border.all(color: const Color(0xFF38BDF8), width: 1.4),
                                   ),
-                                  child: Center(
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          _mouseMode ? Icons.mouse : Icons.touch_app,
-                                          color: const Color(0xFF38BDF8),
-                                          size: 28,
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                                    children: [
+                                      InkWell(
+                                        onTap: () => _sendZeroDelay('action=swipe&x1=0.5&y1=0.3&x2=0.5&y2=0.75'),
+                                        child: const Icon(Icons.keyboard_arrow_up, color: Color(0xFF38BDF8), size: 22),
+                                      ),
+                                      const Text(
+                                        'SCROLL',
+                                        style: TextStyle(
+                                          fontSize: 8.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: Color(0xFF7DD3FC),
+                                          letterSpacing: 0.6,
                                         ),
-                                        const SizedBox(height: 6),
-                                        Text(
-                                          _mouseMode
-                                              ? 'Slide to move TV Mouse Pointer • Tap to Click'
-                                              : 'Swipe Up/Down/Left/Right • Tap to Select',
-                                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                                        ),
-                                      ],
-                                    ),
+                                      ),
+                                      InkWell(
+                                        onTap: () => _sendZeroDelay('action=swipe&x1=0.5&y1=0.75&x2=0.5&y2=0.3'),
+                                        child: const Icon(Icons.keyboard_arrow_down, color: Color(0xFF38BDF8), size: 22),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                              );
-                            },
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _PhoneGlowButton(
+                                  icon: Icons.arrow_back_ios_new,
+                                  label: 'Scroll Left',
+                                  glowColor: const Color(0xFF38BDF8),
+                                  compact: true,
+                                  onPressed: () => _sendZeroDelay('action=swipe&x1=0.2&y1=0.5&x2=0.8&y2=0.5'),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _PhoneGlowButton(
+                                  icon: Icons.arrow_forward_ios,
+                                  label: 'Scroll Right',
+                                  glowColor: const Color(0xFF38BDF8),
+                                  compact: true,
+                                  onPressed: () => _sendZeroDelay('action=swipe&x1=0.8&y1=0.5&x2=0.2&y2=0.5'),
+                                ),
+                              ),
+                            ],
                           ),
                           const SizedBox(height: 10),
                           Wrap(
@@ -2113,6 +2405,13 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                           compact: true,
                           onPressed: () => _sendCommand('action=cancel_timer', 'Timer cleared'),
                         ),
+                        _PhoneGlowButton(
+                          icon: Icons.bedtime,
+                          label: 'Limits',
+                          glowColor: const Color(0xFF818CF8),
+                          compact: true,
+                          onPressed: _connected ? _showSettingsDialog : null,
+                        ),
                       ],
                     ),
                     const SizedBox(height: 10),
@@ -2228,9 +2527,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                       width: double.infinity,
                       padding: const EdgeInsets.all(16),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF111A2E),
+                        color: widget.isDark ? const Color(0xFF111A2E) : Colors.white,
                         borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0xFF6366F1)),
+                        border: Border.all(color: const Color(0xFF6366F1), width: 1.5),
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -2241,28 +2540,68 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                               const SizedBox(width: 8),
                               const Expanded(
                                 child: Text(
-                                  'Gemini AI Guard Agent',
-                                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                                  'Gemini AI Agent (Voice)',
+                                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                                 ),
                               ),
                               DropdownButton<String>(
-                                value: _geminiModel,
+                                value: ['gemini-3.6-flash', 'gemini-2.5-flash', 'gemini-2.0-flash']
+                                        .contains(_geminiModel)
+                                    ? _geminiModel
+                                    : 'gemini-3.6-flash',
                                 underline: const SizedBox.shrink(),
                                 items: const [
                                   DropdownMenuItem(
+                                    value: 'gemini-3.6-flash',
+                                    child: Text('Gemini 3.6 Flash', style: TextStyle(fontSize: 12)),
+                                  ),
+                                  DropdownMenuItem(
                                     value: 'gemini-2.5-flash',
-                                    child: Text('gemini-2.5-flash', style: TextStyle(fontSize: 12)),
+                                    child: Text('Gemini 2.5 Flash', style: TextStyle(fontSize: 12)),
                                   ),
                                   DropdownMenuItem(
                                     value: 'gemini-2.0-flash',
-                                    child: Text('gemini-2.0-flash', style: TextStyle(fontSize: 12)),
+                                    child: Text('Gemini 2.0 Flash', style: TextStyle(fontSize: 12)),
                                   ),
                                 ],
                                 onChanged: (v) {
-                                  if (v != null) setState(() => _geminiModel = v);
+                                  if (v != null) {
+                                    setState(() => _geminiModel = v);
+                                    _savePref('gemini_model', v);
+                                  }
                                 },
                               ),
                             ],
+                          ),
+                          const SizedBox(height: 6),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: widget.isDark ? const Color(0xFF091020) : const Color(0xFFF0F9FF),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Forecast: $_aiRiskForecast',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF818CF8),
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Coach: $_aiRecommendation',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: widget.isDark ? const Color(0xFFCBD5E1) : const Color(0xFF334155),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                           const SizedBox(height: 8),
                           Row(
@@ -2273,8 +2612,8 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                                   obscureText: true,
                                   decoration: InputDecoration(
                                     filled: true,
-                                    fillColor: const Color(0xFF091020),
-                                    hintText: 'Paste Gemini API Key (AIza...)',
+                                    fillColor: widget.isDark ? const Color(0xFF091020) : const Color(0xFFF1F5F9),
+                                    hintText: 'Paste Gemini 3.6 Flash API Key (AIza...)',
                                     isDense: true,
                                     border: OutlineInputBorder(
                                       borderRadius: BorderRadius.circular(8),
@@ -2290,13 +2629,59 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                                 glowColor: const Color(0xFF6366F1),
                                 compact: true,
                                 onPressed: () {
-                                  _savePref('gemini_api_key', _geminiKeyController.text.trim());
-                                  _showSnack('Gemini API key saved');
+                                  if (_rememberGeminiKey) {
+                                    _savePref('gemini_api_key', _geminiKeyController.text.trim());
+                                  } else {
+                                    _savePref('gemini_api_key', '');
+                                  }
+                                  _savePref('gemini_model', _geminiModel);
+                                  _showSnack('Gemini API key & model saved');
                                 },
                               ),
                             ],
                           ),
-                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Checkbox(
+                                value: _rememberGeminiKey,
+                                onChanged: (v) {
+                                  final next = v ?? true;
+                                  setState(() => _rememberGeminiKey = next);
+                                  _savePref('remember_gemini_key', next ? '1' : '0');
+                                  if (!next) {
+                                    _savePref('gemini_api_key', '');
+                                  } else if (_geminiKeyController.text.trim().isNotEmpty) {
+                                    _savePref('gemini_api_key', _geminiKeyController.text.trim());
+                                  }
+                                },
+                              ),
+                              const Expanded(
+                                child: Text(
+                                  'Remember API Key on this phone',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ),
+                              TextButton.icon(
+                                onPressed: () {
+                                  final next = !_autoEyeCare;
+                                  setState(() => _autoEyeCare = next);
+                                  _sendCommand(
+                                    'action=auto_eye_care&enabled=${next ? 1 : 0}',
+                                    'AI Auto Eye-Care ${next ? 'ON' : 'OFF'}',
+                                  );
+                                },
+                                icon: Icon(
+                                  Icons.visibility,
+                                  size: 16,
+                                  color: _autoEyeCare ? const Color(0xFF22C55E) : const Color(0xFF64748B),
+                                ),
+                                label: Text(
+                                  _autoEyeCare ? 'Auto Eye-Care' : 'Manual',
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                              ),
+                            ],
+                          ),
                           Row(
                             children: [
                               Expanded(
@@ -2304,8 +2689,8 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                                   controller: _geminiPromptController,
                                   decoration: InputDecoration(
                                     filled: true,
-                                    fillColor: const Color(0xFF091020),
-                                    hintText: 'Ask Gemini about what is on TV...',
+                                    fillColor: widget.isDark ? const Color(0xFF091020) : const Color(0xFFF1F5F9),
+                                    hintText: 'Speak or ask AI: "Lock TV", "15m timer"...',
                                     isDense: true,
                                     border: OutlineInputBorder(
                                       borderRadius: BorderRadius.circular(8),
@@ -2314,10 +2699,19 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 8),
+                              const SizedBox(width: 6),
+                              _PhoneGlowButton(
+                                icon: _listeningVoice ? Icons.mic : Icons.mic_none,
+                                label: 'Mic',
+                                glowColor: const Color(0xFF22C55E),
+                                isActive: _listeningVoice,
+                                compact: true,
+                                onPressed: _startVoiceAiCommand,
+                              ),
+                              const SizedBox(width: 6),
                               _PhoneGlowButton(
                                 icon: Icons.psychology,
-                                label: _geminiBusy ? '...' : 'Analyze',
+                                label: _geminiBusy ? '...' : 'Ask',
                                 glowColor: const Color(0xFF818CF8),
                                 isActive: _geminiBusy,
                                 compact: true,
@@ -2330,17 +2724,57 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                               ),
                             ],
                           ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              _PhoneGlowButton(
+                                icon: Icons.verified_user,
+                                label: 'Safety Check',
+                                glowColor: const Color(0xFF22C55E),
+                                compact: true,
+                                onPressed: () => _askGemini(
+                                  customPrompt:
+                                      'Is what is currently shown on the TV kid-safe? Reply in 2 short sentences with a Safe / Caution / Lock verdict.',
+                                ),
+                              ),
+                              _PhoneGlowButton(
+                                icon: Icons.remove_red_eye,
+                                label: 'Eye Coach',
+                                glowColor: const Color(0xFF38BDF8),
+                                compact: true,
+                                onPressed: () => _askGemini(
+                                  customPrompt:
+                                      'Based on brightness $_brightnessPct%, blue light $_blueLightPct%, and ${_watchedSeconds ~/ 60} min watched, give 1 short eye-health tip.',
+                                ),
+                              ),
+                              _PhoneGlowButton(
+                                icon: Icons.bedtime,
+                                label: 'Bedtime Ready',
+                                glowColor: const Color(0xFFF59E0B),
+                                compact: true,
+                                onPressed: () => _askGemini(
+                                  customPrompt:
+                                      'Should we wind down TV viewing right now? Give a friendly bedtime recommendation in 2 short sentences.',
+                                ),
+                              ),
+                            ],
+                          ),
                           const SizedBox(height: 10),
                           Container(
                             width: double.infinity,
                             padding: const EdgeInsets.all(12),
                             decoration: BoxDecoration(
-                              color: const Color(0xFF091020),
+                              color: widget.isDark ? const Color(0xFF091020) : const Color(0xFFF1F5F9),
                               borderRadius: BorderRadius.circular(8),
                             ),
                             child: Text(
                               _geminiReply,
-                              style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 13),
+                              style: TextStyle(
+                                color: widget.isDark ? const Color(0xFFE2E8F0) : const Color(0xFF0F172A),
+                                fontSize: 13,
+                              ),
                             ),
                           ),
                         ],
@@ -2483,17 +2917,44 @@ class _PhoneGlowButton extends StatefulWidget {
   State<_PhoneGlowButton> createState() => _PhoneGlowButtonState();
 }
 
-class _PhoneGlowButtonState extends State<_PhoneGlowButton> {
+class _PhoneGlowButtonState extends State<_PhoneGlowButton>
+    with SingleTickerProviderStateMixin {
   bool _focused = false;
   bool _pressed = false;
+  late final AnimationController _bubbleCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _bubbleCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 360),
+    );
+  }
+
+  @override
+  void dispose() {
+    _bubbleCtrl.dispose();
+    super.dispose();
+  }
+
+  void _handleTap() {
+    if (widget.onPressed == null) return;
+    _bubbleCtrl.forward(from: 0);
+    widget.onPressed!.call();
+  }
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final disabled = widget.onPressed == null;
     final highlighted = !disabled && (_focused || _pressed || widget.isActive);
     final borderColor = disabled
-        ? const Color(0xFF1E293B)
+        ? (isDark ? const Color(0xFF1E293B) : const Color(0xFFCBD5E1))
         : (highlighted ? widget.glowColor : widget.glowColor.withValues(alpha: 0.45));
+    final fgColor = disabled
+        ? const Color(0xFF64748B)
+        : (isDark ? Colors.white : const Color(0xFF0F172A));
 
     return Focus(
       onFocusChange: (f) => setState(() => _focused = f),
@@ -2502,10 +2963,10 @@ class _PhoneGlowButtonState extends State<_PhoneGlowButton> {
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(12),
           color: disabled
-              ? const Color(0xFF111A2E).withValues(alpha: 0.5)
+              ? (isDark ? const Color(0xFF111A2E) : const Color(0xFFE2E8F0)).withValues(alpha: 0.5)
               : (highlighted
-                  ? widget.glowColor.withValues(alpha: 0.24)
-                  : const Color(0xFF152036)),
+                  ? widget.glowColor.withValues(alpha: isDark ? 0.24 : 0.16)
+                  : (isDark ? const Color(0xFF152036) : Colors.white)),
           border: Border.all(
             color: borderColor,
             width: highlighted ? 2.2 : 1.1,
@@ -2520,41 +2981,103 @@ class _PhoneGlowButtonState extends State<_PhoneGlowButton> {
                 ]
               : const [],
         ),
-        child: InkWell(
-          onTap: widget.onPressed,
-          onHighlightChanged: (h) => setState(() => _pressed = h),
+        child: ClipRRect(
           borderRadius: BorderRadius.circular(12),
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: widget.compact ? 10 : 14,
-              vertical: widget.compact ? 8 : 11,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  widget.icon,
-                  size: widget.compact ? 16 : 18,
-                  color: disabled ? const Color(0xFF64748B) : Colors.white,
-                ),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    widget.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: widget.compact ? 11 : 13,
-                      fontWeight: FontWeight.w600,
-                      color: disabled ? const Color(0xFF64748B) : Colors.white,
-                    ),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: AnimatedBuilder(
+                    animation: _bubbleCtrl,
+                    builder: (_, _) {
+                      final t = _bubbleCtrl.value;
+                      if (t <= 0 || t >= 1) return const SizedBox.shrink();
+                      return Center(
+                        child: Transform.scale(
+                          scale: 0.3 + t * 2.2,
+                          child: Container(
+                            width: 56,
+                            height: 56,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: widget.glowColor.withValues(alpha: (1 - t) * 0.42),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: (1 - t) * 0.6),
+                                width: 2,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
-              ],
-            ),
+              ),
+              InkWell(
+                onTap: disabled ? null : _handleTap,
+                onHighlightChanged: (h) => setState(() => _pressed = h),
+                borderRadius: BorderRadius.circular(12),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: widget.compact ? 10 : 14,
+                    vertical: widget.compact ? 8 : 11,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        widget.icon,
+                        size: widget.compact ? 16 : 18,
+                        color: fgColor,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          widget.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: widget.compact ? 11 : 13,
+                            fontWeight: FontWeight.w600,
+                            color: fgColor,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _PhoneOnlineLed extends StatelessWidget {
+  const _PhoneOnlineLed({required this.online});
+  final bool online;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = online ? const Color(0xFF22C55E) : const Color(0xFFEF4444);
+    return Container(
+      width: 11,
+      height: 11,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: color,
+        border: Border.all(color: Colors.white.withValues(alpha: 0.75), width: 1.3),
+        boxShadow: [
+          BoxShadow(
+            color: color.withValues(alpha: 0.9),
+            blurRadius: 10,
+            spreadRadius: 2.5,
+          ),
+        ],
       ),
     );
   }

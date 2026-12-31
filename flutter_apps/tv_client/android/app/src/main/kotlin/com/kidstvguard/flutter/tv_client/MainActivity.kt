@@ -143,6 +143,37 @@ class MainActivity : FlutterActivity() {
                         result.success(opened)
                     }
 
+                    "canDrawOverlays" -> {
+                        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            Settings.canDrawOverlays(this)
+                        } else {
+                            true
+                        }
+                        result.success(granted)
+                    }
+
+                    "openOverlaySettings" -> {
+                        val opened = openOverlaySettingsSafely()
+                        result.success(opened)
+                    }
+
+                    "savePref" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        val value = call.argument<String>("value") ?: ""
+                        if (key.isNotEmpty()) {
+                            getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+                                .edit().putString(key, value).apply()
+                        }
+                        result.success(true)
+                    }
+
+                    "getPref" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        val value = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+                            .getString(key, "") ?: ""
+                        result.success(value)
+                    }
+
                     "minimizeToBackground" -> {
                         moveTaskToBack(true)
                         result.success(true)
@@ -204,6 +235,27 @@ class MainActivity : FlutterActivity() {
                 "com.android.tv.settings",
                 "com.android.tv.settings.MainSettings"
             )
+        )
+        for (candidate in candidates) {
+            try {
+                if (candidate.resolveActivity(packageManager) != null) {
+                    candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(candidate)
+                    return true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
+    private fun openOverlaySettingsSafely(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val candidates = listOf(
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_SETTINGS)
         )
         for (candidate in candidates) {
             try {

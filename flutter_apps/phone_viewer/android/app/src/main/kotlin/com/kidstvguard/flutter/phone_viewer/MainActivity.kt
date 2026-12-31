@@ -1,15 +1,26 @@
 package com.kidstvguard.flutter.phone_viewer
 
+import android.Manifest
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Build
+import android.speech.RecognizerIntent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
@@ -18,12 +29,17 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL = "com.kidstvguard.flutter.phone_viewer/native"
         private const val PREFS_NAME = "kidstvguard_parent_prefs"
         private const val DEFAULT_SAMPLE_RATE = 24000
+        private const val TV_ALERT_CHANNEL_ID = "kidstvguard_tv_online"
+        private const val REQ_VOICE = 5201
+        private const val REQ_PHONE_PERMS = 5202
     }
 
     private val audioPlaying = AtomicBoolean(false)
     private var audioThread: Thread? = null
     private var audioTrack: AudioTrack? = null
     private var audioConn: HttpURLConnection? = null
+    private var pendingVoiceResult: MethodChannel.Result? = null
+    private var notifCounter = 200
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -59,6 +75,22 @@ class MainActivity : FlutterActivity() {
                     "getPref" -> {
                         val key = call.argument<String>("key") ?: ""
                         result.success(prefs.getString(key, "") ?: "")
+                    }
+
+                    "requestPhonePermissions" -> {
+                        requestRuntimePermissions()
+                        result.success(true)
+                    }
+
+                    "notifyTvOnline" -> {
+                        val title = call.argument<String>("title") ?: "TV Online"
+                        val body = call.argument<String>("body") ?: "Your Android TV is active."
+                        postTvAlertNotification(title, body)
+                        result.success(true)
+                    }
+
+                    "startVoiceCommand" -> {
+                        launchVoiceInput(result)
                     }
 
                     else -> result.notImplemented()
@@ -157,6 +189,99 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
         }
         audioTrack = null
+    }
+
+    private fun requestRuntimePermissions() {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), REQ_PHONE_PERMS)
+        }
+    }
+
+    private fun postTvAlertNotification(title: String, body: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    TV_ALERT_CHANNEL_ID,
+                    "TV Online Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Notifies when the Android TV turns on or comes online"
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                1,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, TV_ALERT_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this).setPriority(Notification.PRIORITY_HIGH)
+            }
+            val notif = builder
+                .setContentTitle(title)
+                .setContentText(body)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(notifCounter++, notif)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun launchVoiceInput(result: MethodChannel.Result) {
+        if (pendingVoiceResult != null) {
+            result.success("")
+            return
+        }
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a TV command or ask Gemini AI...")
+            }
+            pendingVoiceResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_VOICE)
+        } catch (_: Exception) {
+            pendingVoiceResult = null
+            result.success("")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VOICE) {
+            val res = pendingVoiceResult
+            pendingVoiceResult = null
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                val matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                res?.success(matches?.firstOrNull() ?: "")
+            } else {
+                res?.success("")
+            }
+        }
     }
 
     override fun onDestroy() {

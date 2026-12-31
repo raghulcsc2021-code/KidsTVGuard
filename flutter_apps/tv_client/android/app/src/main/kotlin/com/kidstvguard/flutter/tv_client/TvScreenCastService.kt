@@ -151,6 +151,10 @@ class TvScreenCastService : Service() {
     private var lastRelayFrameMs: Long = 0L
     private var lastRelayStatusMs: Long = 0L
 
+    @Volatile private var serviceStartedAtMs: Long = System.currentTimeMillis()
+    @Volatile private var autoEyeCareEnabled: Boolean = true
+    @Volatile private var aiRiskForecast: String = "Stable viewing pattern"
+    @Volatile private var aiRecommendation: String = "Safe to continue watching"
     @Volatile private var safetyScore: Int = 100
     @Volatile private var eyeStrainRisk: String = "LOW"
     @Volatile private var brightnessPct: Int = 55
@@ -175,10 +179,13 @@ class TvScreenCastService : Service() {
 
                 if (!running.getAndSet(true)) {
                     isServiceRunning = true
+                    serviceStartedAtMs = System.currentTimeMillis()
                     watchedSeconds = 0
                     rapidSceneChanges = 0
                     isLocked = false
                     isLockedNow = false
+                    val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+                    autoEyeCareEnabled = prefs.getBoolean("auto_eye_care", true)
                     acquireWakeAndWifiLocks()
                     initTts()
                     initAndStartRelay()
@@ -777,6 +784,27 @@ class TvScreenCastService : Service() {
             (if (rapidSceneChanges > 15) 10 else 0) +
             (if (mins >= dailyLimitMin) 15 else 0)
         safetyScore = (100 - penalty).coerceIn(10, 100)
+
+        aiRiskForecast = when {
+            bedtime -> "High fatigue risk during bedtime hours"
+            eyeStrainRisk == "HIGH" -> "Eye strain elevated • Break advised in 5m"
+            rapidSceneChanges > 15 -> "High visual stimulation detected"
+            mins >= (dailyLimitMin * 0.85f).toInt() -> "Approaching daily watch limit (${mins}m/${dailyLimitMin}m)"
+            else -> "Healthy viewing pace (${mins}m/${dailyLimitMin}m)"
+        }
+        aiRecommendation = when {
+            bedtime -> "Consider enabling Sleep Screen or Locking TV"
+            eyeStrainRisk == "HIGH" -> "Activate Eye-Care Filter & take a 5-min eye break"
+            rapidSceneChanges > 15 -> "Switch to calmer content or pause for 2 minutes"
+            blueLightPct > 40 -> "Warm Night Filter recommended to cut blue light"
+            else -> "Safe to continue watching"
+        }
+
+        if (autoEyeCareEnabled && (bedtime || eyeStrainRisk == "HIGH" || blueLightPct > 45)) {
+            if (!TvRemoteAccessibilityService.nightFilterEnabled) {
+                TvRemoteAccessibilityService.instance?.setNightFilter(true)
+            }
+        }
     }
 
     private fun buildSummary(): String {
@@ -936,6 +964,8 @@ class TvScreenCastService : Service() {
                             put("deviceName", Build.MODEL ?: "Android TV")
                             put("casting", casting.get())
                             put("locked", isLocked)
+                            put("roomCode", roomCode)
+                            put("startedAtMs", serviceStartedAtMs)
                         }.toString().toByteArray(Charsets.UTF_8)
                         val reply = DatagramPacket(
                             replyJson,
@@ -1161,6 +1191,10 @@ class TvScreenCastService : Service() {
             put("controlPort", CONTROL_PORT)
             put("audioSampleRate", AUDIO_SAMPLE_RATE)
             put("nightFilter", TvRemoteAccessibilityService.nightFilterEnabled)
+            put("startedAtMs", serviceStartedAtMs)
+            put("autoEyeCare", autoEyeCareEnabled)
+            put("aiRiskForecast", aiRiskForecast)
+            put("aiRecommendation", aiRecommendation)
         }.toString()
     }
 
@@ -1247,6 +1281,13 @@ class TvScreenCastService : Service() {
                 } else {
                     handled = false
                 }
+            }
+            "auto_eye_care" -> {
+                val enabled = params["enabled"] == "1" || params["enabled"] == "true"
+                autoEyeCareEnabled = enabled
+                getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+                    .edit().putBoolean("auto_eye_care", enabled).apply()
+                handled = true
             }
             "timer" -> {
                 val clamped = minutes.coerceIn(1, 360)
