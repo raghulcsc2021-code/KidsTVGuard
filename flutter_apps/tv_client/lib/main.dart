@@ -245,10 +245,13 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         if (localIp != null && localIp.isNotEmpty && localIp != '0.0.0.0') {
           _ipAddress = localIp;
         }
+        final castErr = (data['castError'] as String?) ?? '';
         if (!_running) {
           _statusText = 'Stopped - TV Guard idle';
         } else if (_locked) {
           _statusText = 'LOCKED - Waiting for parent unlock on phone';
+        } else if (castErr.isNotEmpty) {
+          _statusText = 'Cast Error: $castErr';
         } else if (_casting) {
           _statusText = 'Live Screen & Audio Cast active on port $_port';
         } else {

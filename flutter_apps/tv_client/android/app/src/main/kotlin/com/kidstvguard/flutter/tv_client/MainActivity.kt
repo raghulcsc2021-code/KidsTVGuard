@@ -31,7 +31,7 @@ class MainActivity : FlutterActivity() {
 
     private var pendingStartResult: MethodChannel.Result? = null
     private var isAttachOnly: Boolean = false
-    private var minimizeAfterProjection: Boolean = false
+    private var pendingProjectionAfterPerm: Boolean = false
     private var eventSink: EventChannel.EventSink? = null
     private var receiverRegistered = false
 
@@ -74,19 +74,10 @@ class MainActivity : FlutterActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
-    private fun launchScreenCaptureIntent(autoMinimize: Boolean) {
-        minimizeAfterProjection = autoMinimize
-        TvRemoteAccessibilityService.autoAcceptProjectionUntilMs = System.currentTimeMillis() + 12_000L
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
-    }
-
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(TvScreenCastService.EXTRA_REQUEST_CAST, false) == true) {
             isAttachOnly = TvScreenCastService.isServiceRunning
-            val autoMin = intent.getBooleanExtra(TvScreenCastService.EXTRA_AUTO_MINIMIZE, true)
-            launchScreenCaptureIntent(autoMinimize = autoMin)
+            launchProjectionAfterPermissions()
         }
     }
 
@@ -98,23 +89,21 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "startGuard" -> {
                         val requestCast = call.argument<Boolean>("requestCast") ?: true
-                        requestRequiredPermissions()
-
                         if (requestCast) {
                             pendingStartResult = result
                             isAttachOnly = false
-                            launchScreenCaptureIntent(autoMinimize = false)
+                            launchProjectionAfterPermissions()
                         } else {
+                            requestRequiredPermissionsIfNeeded()
                             startServiceWithoutProjection()
                             result.success(mapOf("started" to true, "casting" to false))
                         }
                     }
 
                     "enableScreenCast" -> {
-                        requestRequiredPermissions()
                         pendingStartResult = result
                         isAttachOnly = TvScreenCastService.isServiceRunning
-                        launchScreenCaptureIntent(autoMinimize = false)
+                        launchProjectionAfterPermissions()
                     }
 
                     "stopGuard" -> {
@@ -141,37 +130,6 @@ class MainActivity : FlutterActivity() {
                     "openAccessibilitySettings" -> {
                         val opened = openAccessibilitySettingsSafely()
                         result.success(opened)
-                    }
-
-                    "canDrawOverlays" -> {
-                        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            Settings.canDrawOverlays(this)
-                        } else {
-                            true
-                        }
-                        result.success(granted)
-                    }
-
-                    "openOverlaySettings" -> {
-                        val opened = openOverlaySettingsSafely()
-                        result.success(opened)
-                    }
-
-                    "savePref" -> {
-                        val key = call.argument<String>("key") ?: ""
-                        val value = call.argument<String>("value") ?: ""
-                        if (key.isNotEmpty()) {
-                            getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
-                                .edit().putString(key, value).apply()
-                        }
-                        result.success(true)
-                    }
-
-                    "getPref" -> {
-                        val key = call.argument<String>("key") ?: ""
-                        val value = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
-                            .getString(key, "") ?: ""
-                        result.success(value)
                     }
 
                     "minimizeToBackground" -> {
@@ -249,27 +207,6 @@ class MainActivity : FlutterActivity() {
         return false
     }
 
-    private fun openOverlaySettingsSafely(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
-        val candidates = listOf(
-            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
-            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
-            Intent(Settings.ACTION_SETTINGS)
-        )
-        for (candidate in candidates) {
-            try {
-                if (candidate.resolveActivity(packageManager) != null) {
-                    candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(candidate)
-                    return true
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return false
-    }
-
     @SuppressLint("BatteryLife")
     private fun requestBatteryOptimizationExemption() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -286,7 +223,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun requestRequiredPermissions() {
+    private fun requestRequiredPermissionsIfNeeded(): Boolean {
         val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -298,6 +235,41 @@ class MainActivity : FlutterActivity() {
         }
         if (needed.isNotEmpty()) {
             requestPermissions(needed.toTypedArray(), REQ_PERMISSIONS)
+            return true
+        }
+        return false
+    }
+
+    private fun launchProjectionAfterPermissions() {
+        if (requestRequiredPermissionsIfNeeded()) {
+            pendingProjectionAfterPerm = true
+            return
+        }
+        launchMediaProjectionIntentNow()
+    }
+
+    private fun launchMediaProjectionIntentNow() {
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        } catch (_: Exception) {
+            val res = pendingStartResult
+            pendingStartResult = null
+            if (!isAttachOnly) startServiceWithoutProjection()
+            res?.success(mapOf("started" to true, "casting" to false))
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PERMISSIONS && pendingProjectionAfterPerm) {
+            pendingProjectionAfterPerm = false
+            launchMediaProjectionIntentNow()
         }
     }
 
@@ -334,12 +306,7 @@ class MainActivity : FlutterActivity() {
                     startService(intent)
                 }
                 res?.success(mapOf("started" to true, "casting" to true))
-                if (minimizeAfterProjection) {
-                    minimizeAfterProjection = false
-                    moveTaskToBack(true)
-                }
             } else {
-                minimizeAfterProjection = false
                 if (!isAttachOnly) {
                     startServiceWithoutProjection()
                     res?.success(mapOf("started" to true, "casting" to false))
