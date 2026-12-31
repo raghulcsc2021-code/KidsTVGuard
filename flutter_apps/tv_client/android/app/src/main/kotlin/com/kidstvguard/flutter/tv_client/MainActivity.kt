@@ -135,10 +135,12 @@ class MainActivity : FlutterActivity() {
                     }
 
                     "openAccessibilitySettings" -> {
-                        try {
-                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                        } catch (_: Exception) {
-                        }
+                        val opened = openAccessibilitySettingsSafely()
+                        result.success(opened)
+                    }
+
+                    "minimizeToBackground" -> {
+                        moveTaskToBack(true)
                         result.success(true)
                     }
 
@@ -184,6 +186,32 @@ class MainActivity : FlutterActivity() {
                     unregisterStatusReceiver()
                 }
             })
+    }
+
+    private fun openAccessibilitySettingsSafely(): Boolean {
+        val candidates = listOf(
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+            Intent().setClassName(
+                "com.android.tv.settings",
+                "com.android.tv.settings.system.AccessibilityActivity"
+            ),
+            Intent(Settings.ACTION_SETTINGS),
+            Intent().setClassName(
+                "com.android.tv.settings",
+                "com.android.tv.settings.MainSettings"
+            )
+        )
+        for (candidate in candidates) {
+            try {
+                if (candidate.resolveActivity(packageManager) != null) {
+                    candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(candidate)
+                    return true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return false
     }
 
     @SuppressLint("BatteryLife")

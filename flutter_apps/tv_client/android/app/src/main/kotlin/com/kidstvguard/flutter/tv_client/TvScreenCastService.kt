@@ -219,6 +219,32 @@ class TvScreenCastService : Service() {
         return "0.0.0.0"
     }
 
+    private fun getGlobalIpv6Address(): String {
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (!addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isSiteLocalAddress &&
+                        addr is java.net.Inet6Address
+                    ) {
+                        val host = addr.hostAddress?.substringBefore("%") ?: continue
+                        if (!host.startsWith("fe80", ignoreCase = true) &&
+                            !host.startsWith("fc", ignoreCase = true) &&
+                            !host.startsWith("fd", ignoreCase = true)
+                        ) {
+                            return host
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return ""
+    }
+
     private fun refreshPortForwardAsync() {
         executor.execute {
             val localIp = getLocalIpAddress()
@@ -879,6 +905,7 @@ class TvScreenCastService : Service() {
             put("bedtimeEndHour", bedtimeEndHour)
             put("dailyLimitMin", dailyLimitMin)
             put("localIp", getLocalIpAddress())
+            put("ipv6Address", getGlobalIpv6Address())
             put("publicIp", publicIp)
             put("upnpMapped", upnpMapped)
             put("portForwardStatus", portForwardStatus)

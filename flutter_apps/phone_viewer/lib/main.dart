@@ -85,6 +85,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   bool _bedtimeAlert = false;
   bool _mouseMode = false;
   bool _directTouchOnVideo = true;
+  bool _floatingWindow = false;
+  bool _audioStarted = false;
+  Offset _pipOffset = const Offset(16, 80);
 
   int _safetyScore = 100;
   int _brightnessPct = 0;
@@ -102,6 +105,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   String _deviceName = 'Android TV';
   String _remoteUrl = '';
+  String _ipv6Url = '';
   bool _upnpMapped = false;
   String _portForwardStatus = '';
   String _eyeStrainRisk = 'LOW';
@@ -120,7 +124,18 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   double _pendingMouseDx = 0;
   double _pendingMouseDy = 0;
 
-  String get _baseUrl => _urlController.text.trim().replaceAll(RegExp(r'/$'), '');
+  String get _baseUrl {
+    var raw = _urlController.text.trim().replaceAll(RegExp(r'/$'), '');
+    if (raw.isEmpty) return '';
+    if (!raw.startsWith('http://') && !raw.startsWith('https://')) {
+      raw = 'http://$raw';
+    }
+    final uri = Uri.tryParse(raw);
+    if (uri != null && !uri.hasPort && uri.scheme == 'http') {
+      raw = '$raw:8080';
+    }
+    return raw;
+  }
 
   @override
   void initState() {
@@ -314,11 +329,15 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   Future<void> _startAudio() async {
     if (!_connected || !_audioEnabled) return;
     try {
+      _audioStarted = true;
       await _nativeChannel.invokeMethod('startAudio', {'url': '$_baseUrl/audio'});
-    } catch (_) {}
+    } catch (_) {
+      _audioStarted = false;
+    }
   }
 
   Future<void> _stopAudio() async {
+    _audioStarted = false;
     try {
       await _nativeChannel.invokeMethod('stopAudio');
     } catch (_) {}
@@ -348,7 +367,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     _streamActive = true;
     final url = '$_baseUrl/stream';
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 5)
+      ..connectionTimeout = const Duration(seconds: 12)
       ..autoUncompress = false;
     _streamClient = client;
 
@@ -455,7 +474,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   Future<void> _pollStatus() async {
     if (!_connected) return;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final req = await client.getUrl(Uri.parse('$_baseUrl/status'));
       final res = await req.close();
@@ -463,10 +482,11 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       final data = jsonDecode(body) as Map<String, dynamic>;
 
       if (!mounted) return;
+      final audioNow = (data['audioActive'] as bool?) ?? false;
       setState(() {
         _reachabilityOk = true;
         _castingOnTv = (data['casting'] as bool?) ?? false;
-        _tvAudioActive = (data['audioActive'] as bool?) ?? false;
+        _tvAudioActive = audioNow;
         _remoteControlReady = (data['remoteControlReady'] as bool?) ?? false;
         _locked = (data['locked'] as bool?) ?? false;
         _bedtimeAlert = (data['bedtimeAlert'] as bool?) ?? false;
@@ -488,9 +508,16 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
         if (pubIp.isNotEmpty) {
           _remoteUrl = 'http://$pubIp:8080';
         }
+        final ipv6 = (data['ipv6Address'] as String?) ?? '';
+        if (ipv6.isNotEmpty) {
+          _ipv6Url = 'http://[$ipv6]:8080';
+        }
         _upnpMapped = (data['upnpMapped'] as bool?) ?? _upnpMapped;
         _portForwardStatus = (data['portForwardStatus'] as String?) ?? _portForwardStatus;
       });
+      if (_audioEnabled && audioNow && !_audioStarted) {
+        _startAudio();
+      }
     } catch (_) {
       if (mounted && _reachabilityOk) {
         setState(() => _reachabilityOk = false);
@@ -501,7 +528,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   }
 
   Future<bool> _sendCommand(String query, String label, {bool silent = false}) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final req = await client.getUrl(Uri.parse('$_baseUrl/command?$query'));
       final res = await req.close();
@@ -912,7 +939,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
     return Scaffold(
       body: SafeArea(
-        child: SingleChildScrollView(
+        child: Stack(
+          children: [
+            SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1023,6 +1052,15 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                         _connect();
                       },
                     ),
+                    if (_ipv6Url.isNotEmpty)
+                      ActionChip(
+                        avatar: const Icon(Icons.lan, size: 16, color: Color(0xFF7DD3FC)),
+                        label: const Text('Use IPv6', style: TextStyle(fontSize: 12)),
+                        onPressed: () {
+                          _urlController.text = _ipv6Url;
+                          _connect();
+                        },
+                      ),
                     if (_connected && !_castingOnTv)
                       ActionChip(
                         avatar: const Icon(Icons.cast, size: 16, color: Color(0xFF38BDF8)),
@@ -1142,6 +1180,18 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                               onPressed: _saveSnapshot,
                               icon: const Icon(Icons.camera_alt_outlined, size: 19),
                               tooltip: 'Save Snapshot',
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () => setState(() => _floatingWindow = !_floatingWindow),
+                              icon: Icon(
+                                Icons.picture_in_picture_alt,
+                                size: 20,
+                                color: _floatingWindow
+                                    ? const Color(0xFF38BDF8)
+                                    : const Color(0xFFCBD5E1),
+                              ),
+                              tooltip: 'Separate Floating TV Window',
                             ),
                             IconButton(
                               visualDensity: VisualDensity.compact,
@@ -1752,6 +1802,75 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
               ),
             ],
           ),
+        ),
+            if (_floatingWindow && _connected)
+              Positioned(
+                left: _pipOffset.dx,
+                top: _pipOffset.dy,
+                child: GestureDetector(
+                  onPanUpdate: (d) {
+                    setState(() {
+                      _pipOffset = Offset(
+                        (_pipOffset.dx + d.delta.dx).clamp(0.0, 260.0),
+                        (_pipOffset.dy + d.delta.dy).clamp(0.0, 560.0),
+                      );
+                    });
+                  },
+                  child: Material(
+                    elevation: 10,
+                    borderRadius: BorderRadius.circular(12),
+                    color: Colors.black,
+                    child: Container(
+                      width: 196,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFF38BDF8), width: 1.5),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: const BoxDecoration(
+                              color: Color(0xFF1E293B),
+                              borderRadius: BorderRadius.vertical(top: Radius.circular(10)),
+                            ),
+                            child: Row(
+                              children: [
+                                const Expanded(
+                                  child: Text(
+                                    'TV Window',
+                                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold),
+                                  ),
+                                ),
+                                GestureDetector(
+                                  onTap: () => setState(() => _floatingWindow = false),
+                                  child: const Icon(Icons.close, size: 15),
+                                ),
+                              ],
+                            ),
+                          ),
+                          AspectRatio(
+                            aspectRatio: 16 / 9,
+                            child: ClipRRect(
+                              borderRadius: const BorderRadius.vertical(bottom: Radius.circular(10)),
+                              child: ValueListenableBuilder<Uint8List?>(
+                                valueListenable: _frameNotifier,
+                                builder: (_, bytes, _) => bytes != null
+                                    ? Image.memory(bytes, gaplessPlayback: true, fit: BoxFit.contain)
+                                    : const Center(
+                                        child: Text('No frame', style: TextStyle(fontSize: 10)),
+                                      ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );

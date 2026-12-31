@@ -45,6 +45,7 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
 
   StreamSubscription<dynamic>? _eventSub;
   String _ipAddress = '0.0.0.0';
+  String _ipv6Address = '';
   String _publicIp = '';
   bool _upnpMapped = false;
   String _portForwardStatus = 'UPnP Port Forward: idle';
@@ -110,6 +111,8 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
       if (res != null && res['running'] == true) {
         final jsonStr = res['json'] as String? ?? '{}';
         _applyStatusJson(jsonStr);
+      } else if (res != null && res['running'] == false && mounted) {
+        await _startGuard(requestCast: true);
       }
     } catch (_) {}
   }
@@ -135,6 +138,7 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         _eyeStrainRisk = (data['eyeStrainRisk'] as String?) ?? 'LOW';
         _aiSummary = (data['summary'] as String?) ?? _aiSummary;
         _parentMessage = (data['message'] as String?) ?? _parentMessage;
+        _ipv6Address = (data['ipv6Address'] as String?) ?? _ipv6Address;
         _publicIp = (data['publicIp'] as String?) ?? _publicIp;
         _upnpMapped = (data['upnpMapped'] as bool?) ?? _upnpMapped;
         _portForwardStatus = (data['portForwardStatus'] as String?) ?? _portForwardStatus;
@@ -307,6 +311,13 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
                               color: Color(0xFF38BDF8),
                             ),
                           ),
+                          if (_ipv6Address.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              'IPv6 (Cross-Network): http://[$_ipv6Address]:$_port',
+                              style: const TextStyle(fontSize: 12, color: Color(0xFF7DD3FC)),
+                            ),
+                          ],
                           const SizedBox(height: 6),
                           Text(
                             _publicIp.isNotEmpty
@@ -414,6 +425,16 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
                               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
                             ),
                           ),
+                        if (_running)
+                          ElevatedButton.icon(
+                            onPressed: () => _castChannel.invokeMethod('minimizeToBackground'),
+                            icon: const Icon(Icons.visibility_off),
+                            label: const Text('Run in Background'),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF0F766E),
+                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                            ),
+                          ),
                         ElevatedButton.icon(
                           onPressed: _running ? _stopGuard : null,
                           icon: const Icon(Icons.stop_circle_outlined),
@@ -424,7 +445,20 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
                           ),
                         ),
                         ElevatedButton.icon(
-                          onPressed: () => _castChannel.invokeMethod('openAccessibilitySettings'),
+                          onPressed: () async {
+                            final opened = await _castChannel.invokeMethod<bool>(
+                              'openAccessibilitySettings',
+                            );
+                            if (opened == false && context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Open TV Settings → Accessibility → KidsTVGuard to enable Touch/Mouse',
+                                  ),
+                                ),
+                              );
+                            }
+                          },
                           icon: const Icon(Icons.mouse),
                           label: Text(
                             _remoteControlReady ? 'Touch/Mouse Enabled' : 'Enable Touch/Mouse',
