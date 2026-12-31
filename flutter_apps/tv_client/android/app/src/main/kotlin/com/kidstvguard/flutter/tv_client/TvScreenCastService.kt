@@ -384,7 +384,15 @@ class TvScreenCastService : Service() {
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             }
-            startForeground(NOTIF_ID, notification, fgsType)
+            try {
+                startForeground(NOTIF_ID, notification, fgsType)
+            } catch (e: Exception) {
+                castError = e.message ?: "Foreground type error"
+                try {
+                    startForeground(NOTIF_ID, notification)
+                } catch (_: Exception) {
+                }
+            }
         } else {
             startForeground(NOTIF_ID, notification)
         }
@@ -428,7 +436,7 @@ class TvScreenCastService : Service() {
             val (width, height) = when (qualityLevel) {
                 "low" -> 640 to 360
                 "high" -> 1280 to 720
-                else -> 854 to 480
+                else -> 960 to 540
             }
             val dpi = resources.displayMetrics.densityDpi
 
@@ -917,6 +925,7 @@ class TvScreenCastService : Service() {
         out.flush()
 
         var lastSentSeq = -1L
+        var lastSentTimeMs = 0L
         while (running.get()) {
             try {
                 if (casting.get()) {
@@ -925,12 +934,15 @@ class TvScreenCastService : Service() {
                             frameLock.wait(250L)
                         }
                     }
+                    val now = System.currentTimeMillis()
                     val currentSeq = frameSeq.get()
                     val jpeg = latestJpeg.get()
-                    if (jpeg != null && currentSeq != lastSentSeq) {
+                    if (jpeg != null && (currentSeq != lastSentSeq || now - lastSentTimeMs >= 900L)) {
                         lastSentSeq = currentSeq
+                        lastSentTimeMs = now
                         writeMjpegFrame(out, jpeg)
                     } else if (jpeg == null) {
+                        lastSentTimeMs = now
                         writeMjpegFrame(out, buildPlaceholderJpeg())
                         Thread.sleep(400L)
                     }
@@ -976,6 +988,7 @@ class TvScreenCastService : Service() {
             put("streaming", running.get())
             put("casting", casting.get())
             put("audioActive", audioActive.get())
+            put("audioSampleRate", AUDIO_SAMPLE_RATE)
             put("remoteControlReady", TvRemoteAccessibilityService.instance != null)
             put("cursorX", TvRemoteAccessibilityService.cursorX.toDouble())
             put("cursorY", TvRemoteAccessibilityService.cursorY.toDouble())
@@ -1162,7 +1175,12 @@ class TvScreenCastService : Service() {
         val now = System.currentTimeMillis()
         if (relayConnected && now - lastRelayStatusMs >= 1800L) {
             lastRelayStatusMs = now
-            executor.execute { mqttRelay?.publishStatus(json) }
+            executor.execute {
+                mqttRelay?.publishStatus(json)
+                if (!casting.get()) {
+                    mqttRelay?.publishFrame(buildPlaceholderJpeg())
+                }
+            }
         }
     }
 

@@ -148,9 +148,6 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         _rememberOverlay = rem != '0';
         _overlayGranted = granted;
       });
-      if (_rememberOverlay && !granted) {
-        await _castChannel.invokeMethod('openOverlaySettings');
-      }
     } catch (_) {}
   }
 
