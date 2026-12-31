@@ -27,6 +27,20 @@ jobs:
         with:
           channel: stable
 
+      - name: Ensure Release Keystores
+        run: |
+          for app in tv_client phone_viewer; do
+            KS="flutter_apps/$app/android/app/kidstvguard-release.jks"
+            if [ ! -f "$KS" ]; then
+              keytool -genkeypair -v \
+                -keystore "$KS" \
+                -alias kidstvguard \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -storepass kidstvguard2026 -keypass kidstvguard2026 \
+                -dname "CN=KidsTVGuard, OU=Mobile, O=KidsTVGuard, L=Bengaluru, ST=KA, C=IN"
+            fi
+          done
+
       - name: Build Flutter TV Client APK
         working-directory: flutter_apps/tv_client
         run: flutter build apk --release
