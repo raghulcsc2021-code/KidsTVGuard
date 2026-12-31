@@ -13,9 +13,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
 class TvRemoteAccessibilityService : AccessibilityService() {
 
@@ -29,31 +31,101 @@ class TvRemoteAccessibilityService : AccessibilityService() {
 
         @Volatile
         var cursorY: Float = 0.5f
+
+        @Volatile
+        var autoAcceptProjectionUntilMs: Long = 0L
+
+        @Volatile
+        var autoConfirmPowerOffUntilMs: Long = 0L
+
+        @Volatile
+        var nightFilterEnabled: Boolean = false
+            private set
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
     private var cursorView: PointerOverlayView? = null
     private var cursorParams: WindowManager.LayoutParams? = null
+    private var nightFilterView: View? = null
     private val hideRunnable = Runnable { cursorView?.visibility = View.GONE }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        mainHandler.post { initCursorOverlay() }
+        mainHandler.post {
+            initCursorOverlay()
+            initNightFilterOverlay()
+        }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val now = System.currentTimeMillis()
+        if (now < autoAcceptProjectionUntilMs) {
+            val root = rootInActiveWindow ?: return
+            val pkg = root.packageName?.toString() ?: ""
+            if (pkg.contains("systemui") || pkg.contains("packageinstaller") || pkg == "android") {
+                if (findAndClickButton(root, listOf("start now", "allow", "cast", "accept", "start"))) {
+                    autoAcceptProjectionUntilMs = 0L
+                    return
+                }
+            }
+        }
+        if (now < autoConfirmPowerOffUntilMs) {
+            val root = rootInActiveWindow ?: return
+            if (findAndClickButton(root, listOf("power off", "shut down", "turn off"))) {
+                autoConfirmPowerOffUntilMs = 0L
+            }
+        }
+    }
+
+    private fun findAndClickButton(root: AccessibilityNodeInfo, keywords: List<String>): Boolean {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var button1Node: AccessibilityNodeInfo? = null
+
+        while (queue.isNotEmpty()) {
+            val node = queue.removeFirst()
+            val text = node.text?.toString()?.trim()?.lowercase() ?: ""
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+            val resId = node.viewIdResourceName?.lowercase() ?: ""
+
+            if (node.isClickable && node.isEnabled) {
+                if (keywords.any { kw -> text == kw || desc == kw || text.contains(kw) }) {
+                    return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+                if (resId == "android:id/button1" || resId.endsWith(":id/button1")) {
+                    button1Node = node
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        if (button1Node != null) {
+            return button1Node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        return false
+    }
 
     override fun onInterrupt() {}
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        removeCursorOverlay()
+        removeOverlays()
         if (instance === this) {
             instance = null
         }
         super.onDestroy()
+    }
+
+    private fun overlayType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY
+        }
     }
 
     private fun initCursorOverlay() {
@@ -61,17 +133,11 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val view = PointerOverlayView(this)
             view.visibility = View.GONE
-            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY
-            }
-            val sizePx = (48 * resources.displayMetrics.density).toInt().coerceAtLeast(48)
+            val sizePx = (56 * resources.displayMetrics.density).toInt().coerceAtLeast(56)
             val params = WindowManager.LayoutParams(
                 sizePx,
                 sizePx,
-                type,
+                overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -88,15 +154,46 @@ class TvRemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun removeCursorOverlay() {
+    private fun initNightFilterOverlay() {
         try {
-            if (cursorView != null) {
-                windowManager?.removeView(cursorView)
+            val view = View(this).apply {
+                setBackgroundColor(Color.argb(72, 255, 136, 0))
+                visibility = if (nightFilterEnabled) View.VISIBLE else View.GONE
             }
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            )
+            windowManager?.addView(view, params)
+            nightFilterView = view
+        } catch (_: Exception) {
+        }
+    }
+
+    fun setNightFilter(enabled: Boolean) {
+        nightFilterEnabled = enabled
+        mainHandler.post {
+            nightFilterView?.visibility = if (enabled) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun removeOverlays() {
+        try {
+            if (cursorView != null) windowManager?.removeView(cursorView)
+        } catch (_: Exception) {
+        }
+        try {
+            if (nightFilterView != null) windowManager?.removeView(nightFilterView)
         } catch (_: Exception) {
         }
         cursorView = null
         cursorParams = null
+        nightFilterView = null
     }
 
     private fun showPointerAt(normX: Float, normY: Float, isClick: Boolean) {
@@ -106,9 +203,10 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             val dm = resources.displayMetrics
             val px = (normX.coerceIn(0.01f, 0.99f) * dm.widthPixels).toInt()
             val py = (normY.coerceIn(0.01f, 0.99f) * dm.heightPixels).toInt()
-            val half = params.width / 2
-            params.x = px - half
-            params.y = py - half
+            // Tip of arrow is near (10, 10) inside view
+            val tipOffset = (params.width * 0.18f).toInt()
+            params.x = px - tipOffset
+            params.y = py - tipOffset
             view.isClickFlash = isClick
             view.visibility = View.VISIBLE
             view.invalidate()
@@ -120,10 +218,10 @@ class TvRemoteAccessibilityService : AccessibilityService() {
                 mainHandler.postDelayed({
                     view.isClickFlash = false
                     view.invalidate()
-                }, 320L)
+                }, 260L)
             }
             mainHandler.removeCallbacks(hideRunnable)
-            mainHandler.postDelayed(hideRunnable, 5000L)
+            mainHandler.postDelayed(hideRunnable, 12000L)
         }
     }
 
@@ -134,7 +232,17 @@ class TvRemoteAccessibilityService : AccessibilityService() {
         cursorX = nx
         cursorY = ny
         showPointerAt(nx, ny, isClick = true)
-        return dispatchTapPx(nx * dm.widthPixels, ny * dm.heightPixels)
+        return dispatchTapPx(nx * dm.widthPixels, ny * dm.heightPixels, 45L)
+    }
+
+    fun performLongPressNorm(normX: Float, normY: Float): Boolean {
+        val dm = resources.displayMetrics
+        val nx = normX.coerceIn(0.01f, 0.99f)
+        val ny = normY.coerceIn(0.01f, 0.99f)
+        cursorX = nx
+        cursorY = ny
+        showPointerAt(nx, ny, isClick = true)
+        return dispatchTapPx(nx * dm.widthPixels, ny * dm.heightPixels, 650L)
     }
 
     fun moveCursor(dxNorm: Float, dyNorm: Float): Pair<Float, Float> {
@@ -144,11 +252,18 @@ class TvRemoteAccessibilityService : AccessibilityService() {
         return cursorX to cursorY
     }
 
+    fun setCursorNorm(nx: Float, ny: Float): Pair<Float, Float> {
+        cursorX = nx.coerceIn(0.01f, 0.99f)
+        cursorY = ny.coerceIn(0.01f, 0.99f)
+        showPointerAt(cursorX, cursorY, isClick = false)
+        return cursorX to cursorY
+    }
+
     fun clickAtCursor(): Boolean {
         return performTapNorm(cursorX, cursorY)
     }
 
-    fun performSwipeNorm(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 220L): Boolean {
+    fun performSwipeNorm(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 140L): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val dm = resources.displayMetrics
         val startX = x1.coerceIn(0.02f, 0.98f) * dm.widthPixels
@@ -166,12 +281,48 @@ class TvRemoteAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    private fun dispatchMediaKey(keyCode: Int): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        return true
+    }
+
     fun performRemoteKey(key: String): Boolean {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         return when (key) {
             "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
             "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
             "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            "power_dialog" -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+            "sleep" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                } else {
+                    performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+                }
+            }
+            "power_off" -> {
+                // 1. Try direct shutdown via su if TV box is rooted
+                var shutdownTriggered = false
+                try {
+                    val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "svc power shutdown || reboot -p"))
+                    shutdownTriggered = p.waitFor() == 0
+                } catch (_: Exception) {
+                }
+                if (!shutdownTriggered) {
+                    autoConfirmPowerOffUntilMs = System.currentTimeMillis() + 10_000L
+                    val dialogOk = performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+                    if (!dialogOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                    } else {
+                        dialogOk
+                    }
+                } else {
+                    true
+                }
+            }
             "vol_up" -> {
                 am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
                 true
@@ -186,19 +337,22 @@ class TvRemoteAccessibilityService : AccessibilityService() {
                 }
                 true
             }
-            "up" -> performSwipeNorm(0.5f, 0.65f, 0.5f, 0.35f, 180L)
-            "down" -> performSwipeNorm(0.5f, 0.35f, 0.5f, 0.65f, 180L)
-            "left" -> performSwipeNorm(0.65f, 0.5f, 0.35f, 0.5f, 180L)
-            "right" -> performSwipeNorm(0.35f, 0.5f, 0.65f, 0.5f, 180L)
+            "play_pause" -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            "media_next" -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+            "media_prev" -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+            "up" -> performSwipeNorm(0.5f, 0.65f, 0.5f, 0.35f, 75L)
+            "down" -> performSwipeNorm(0.5f, 0.35f, 0.5f, 0.65f, 75L)
+            "left" -> performSwipeNorm(0.65f, 0.5f, 0.35f, 0.5f, 75L)
+            "right" -> performSwipeNorm(0.35f, 0.5f, 0.65f, 0.5f, 75L)
             "ok" -> clickAtCursor()
             else -> false
         }
     }
 
-    private fun dispatchTapPx(x: Float, y: Float): Boolean {
+    private fun dispatchTapPx(x: Float, y: Float, durationMs: Long): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGesture(gesture, null, null)
     }
@@ -212,6 +366,12 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             color = Color.parseColor("#38BDF8")
         }
 
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 6f
+            color = Color.argb(140, 56, 189, 248)
+        }
+
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = Color.WHITE
@@ -219,20 +379,37 @@ class TvRemoteAccessibilityService : AccessibilityService() {
 
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3f
+            strokeWidth = 2.5f
             color = Color.parseColor("#0284C7")
         }
 
+        private val arrowPath = Path()
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val cx = width / 2f
-            val cy = height / 2f
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val tipX = w * 0.18f
+            val tipY = h * 0.18f
+
             if (isClickFlash) {
-                ringPaint.alpha = 220
-                canvas.drawCircle(cx, cy, width * 0.42f, ringPaint)
+                ringPaint.alpha = 235
+                canvas.drawCircle(tipX, tipY, w * 0.30f, ringPaint)
             }
-            canvas.drawCircle(cx, cy, width * 0.16f, fillPaint)
-            canvas.drawCircle(cx, cy, width * 0.16f, borderPaint)
+
+            arrowPath.reset()
+            arrowPath.moveTo(tipX, tipY)
+            arrowPath.lineTo(tipX, tipY + h * 0.58f)
+            arrowPath.lineTo(tipX + w * 0.16f, tipY + h * 0.43f)
+            arrowPath.lineTo(tipX + w * 0.30f, tipY + h * 0.65f)
+            arrowPath.lineTo(tipX + w * 0.39f, tipY + h * 0.60f)
+            arrowPath.lineTo(tipX + w * 0.25f, tipY + h * 0.38f)
+            arrowPath.lineTo(tipX + w * 0.45f, tipY + h * 0.36f)
+            arrowPath.close()
+
+            canvas.drawPath(arrowPath, glowPaint)
+            canvas.drawPath(arrowPath, fillPaint)
+            canvas.drawPath(arrowPath, borderPaint)
         }
     }
 }

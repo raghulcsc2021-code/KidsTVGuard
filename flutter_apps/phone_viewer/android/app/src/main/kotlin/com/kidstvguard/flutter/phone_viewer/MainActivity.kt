@@ -17,7 +17,7 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "com.kidstvguard.flutter.phone_viewer/native"
         private const val PREFS_NAME = "kidstvguard_parent_prefs"
-        private const val AUDIO_SAMPLE_RATE = 16000
+        private const val DEFAULT_SAMPLE_RATE = 24000
     }
 
     private val audioPlaying = AtomicBoolean(false)
@@ -35,8 +35,9 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "startAudio" -> {
                         val url = call.argument<String>("url") ?: ""
+                        val sampleRate = call.argument<Int>("sampleRate") ?: DEFAULT_SAMPLE_RATE
                         if (url.isNotEmpty()) {
-                            startAudioStream(url)
+                            startAudioStream(url, sampleRate)
                         }
                         result.success(true)
                     }
@@ -65,20 +66,21 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun startAudioStream(streamUrl: String) {
+    private fun startAudioStream(streamUrl: String, sampleRate: Int) {
         stopAudioStream()
         audioPlaying.set(true)
 
         audioThread = Thread {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
             var input: InputStream? = null
             try {
                 val minBuf = AudioTrack.getMinBufferSize(
-                    AUDIO_SAMPLE_RATE,
+                    sampleRate,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(2048)
+                ).coerceAtLeast(1024)
 
-                val track = AudioTrack.Builder()
+                val trackBuilder = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -88,25 +90,29 @@ class MainActivity : FlutterActivity() {
                     .setAudioFormat(
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(AUDIO_SAMPLE_RATE)
+                            .setSampleRate(sampleRate)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
                     )
-                    .setBufferSizeInBytes(minBuf * 2)
+                    .setBufferSizeInBytes(minBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
 
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                }
+
+                val track = trackBuilder.build()
                 audioTrack = track
                 track.play()
 
                 val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000
+                    connectTimeout = 4000
                     readTimeout = 8000
                 }
                 audioConn = conn
                 input = conn.inputStream
 
-                val buf = ByteArray(1024)
+                val buf = ByteArray(960)
                 while (audioPlaying.get()) {
                     val read = input.read(buf)
                     if (read <= 0) break

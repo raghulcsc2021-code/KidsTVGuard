@@ -31,6 +31,7 @@ class MainActivity : FlutterActivity() {
 
     private var pendingStartResult: MethodChannel.Result? = null
     private var isAttachOnly: Boolean = false
+    private var minimizeAfterProjection: Boolean = false
     private var eventSink: EventChannel.EventSink? = null
     private var receiverRegistered = false
 
@@ -73,12 +74,19 @@ class MainActivity : FlutterActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
+    private fun launchScreenCaptureIntent(autoMinimize: Boolean) {
+        minimizeAfterProjection = autoMinimize
+        TvRemoteAccessibilityService.autoAcceptProjectionUntilMs = System.currentTimeMillis() + 12_000L
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        @Suppress("DEPRECATION")
+        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(TvScreenCastService.EXTRA_REQUEST_CAST, false) == true) {
             isAttachOnly = TvScreenCastService.isServiceRunning
-            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            @Suppress("DEPRECATION")
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+            val autoMin = intent.getBooleanExtra(TvScreenCastService.EXTRA_AUTO_MINIMIZE, true)
+            launchScreenCaptureIntent(autoMinimize = autoMin)
         }
     }
 
@@ -95,9 +103,7 @@ class MainActivity : FlutterActivity() {
                         if (requestCast) {
                             pendingStartResult = result
                             isAttachOnly = false
-                            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                            @Suppress("DEPRECATION")
-                            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                            launchScreenCaptureIntent(autoMinimize = false)
                         } else {
                             startServiceWithoutProjection()
                             result.success(mapOf("started" to true, "casting" to false))
@@ -108,9 +114,7 @@ class MainActivity : FlutterActivity() {
                         requestRequiredPermissions()
                         pendingStartResult = result
                         isAttachOnly = TvScreenCastService.isServiceRunning
-                        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                        @Suppress("DEPRECATION")
-                        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                        launchScreenCaptureIntent(autoMinimize = false)
                     }
 
                     "stopGuard" -> {
@@ -278,7 +282,12 @@ class MainActivity : FlutterActivity() {
                     startService(intent)
                 }
                 res?.success(mapOf("started" to true, "casting" to true))
+                if (minimizeAfterProjection) {
+                    minimizeAfterProjection = false
+                    moveTaskToBack(true)
+                }
             } else {
+                minimizeAfterProjection = false
                 if (!isAttachOnly) {
                     startServiceWithoutProjection()
                     res?.success(mapOf("started" to true, "casting" to false))
