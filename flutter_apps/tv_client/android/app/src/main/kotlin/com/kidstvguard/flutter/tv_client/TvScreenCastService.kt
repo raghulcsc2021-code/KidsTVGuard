@@ -1,0 +1,809 @@
+package com.kidstvguard.flutter.tv_client
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
+import java.util.Calendar
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class TvScreenCastService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.kidstvguard.flutter.tv_client.ACTION_START"
+        const val ACTION_ATTACH_PROJECTION = "com.kidstvguard.flutter.tv_client.ACTION_ATTACH_PROJECTION"
+        const val ACTION_STOP = "com.kidstvguard.flutter.tv_client.ACTION_STOP"
+        const val ACTION_LOCAL_COMMAND = "com.kidstvguard.flutter.tv_client.ACTION_LOCAL_COMMAND"
+
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_PAIRING_CODE = "pairing_code"
+        const val EXTRA_CMD_ACTION = "cmd_action"
+        const val EXTRA_CMD_MINUTES = "cmd_minutes"
+        const val EXTRA_CMD_TEXT = "cmd_text"
+
+        const val BROADCAST_STATUS = "com.kidstvguard.flutter.tv_client.STATUS_UPDATE"
+        const val EXTRA_JSON = "status_json"
+
+        const val STREAM_PORT = 8080
+        const val DISCOVERY_PORT = 45678
+        private const val NOTIF_ID = 101
+        private const val CHANNEL_ID = "kidstvguard_tv_cast"
+
+        @Volatile
+        var isServiceRunning: Boolean = false
+            private set
+
+        @Volatile
+        var latestStatusJson: String = "{}"
+            private set
+    }
+
+    private val running = AtomicBoolean(false)
+    private val casting = AtomicBoolean(false)
+    private val latestJpeg = AtomicReference<ByteArray?>(null)
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var serverSocket: ServerSocket? = null
+    private var discoverySocket: DatagramSocket? = null
+
+    private val executor = Executors.newCachedThreadPool()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile private var timerEndMs: Long = 0L
+    @Volatile private var timerTotalSec: Int = 0
+    @Volatile private var isLocked: Boolean = false
+    @Volatile private var watchedSeconds: Int = 0
+    @Volatile private var lastParentMessage: String = "Messages from parent phone will appear here."
+    @Volatile private var pairingCode: String = "000000"
+    @Volatile private var qualityLevel: String = "medium"
+    @Volatile private var bedtimeStartHour: Int = 21
+    @Volatile private var bedtimeEndHour: Int = 6
+    @Volatile private var dailyLimitMin: Int = 120
+
+    @Volatile private var safetyScore: Int = 100
+    @Volatile private var eyeStrainRisk: String = "LOW"
+    @Volatile private var brightnessPct: Int = 55
+    @Volatile private var blueLightPct: Int = 34
+    @Volatile private var rapidSceneChanges: Int = 0
+    private var previousBrightness: Float = 0.5f
+    private var lastFrameCaptureMs: Long = 0L
+    private var frameCounter: Int = 0
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                intent.getStringExtra(EXTRA_PAIRING_CODE)?.let { pairingCode = it }
+                val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                @Suppress("DEPRECATION")
+                val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+                val hasProjection = code == Activity.RESULT_OK && data != null
+
+                startForegroundWithType(hasProjection)
+
+                if (!running.getAndSet(true)) {
+                    isServiceRunning = true
+                    watchedSeconds = 0
+                    rapidSceneChanges = 0
+                    isLocked = false
+                    startHttpServer()
+                    startDiscoveryServer()
+                    startTickerLoop()
+                }
+                if (hasProjection && data != null) {
+                    startProjection(code, data)
+                }
+                publishStatus()
+            }
+
+            ACTION_ATTACH_PROJECTION -> {
+                val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                @Suppress("DEPRECATION")
+                val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+                if (code == Activity.RESULT_OK && data != null) {
+                    startForegroundWithType(true)
+                    startProjection(code, data)
+                    publishStatus()
+                }
+            }
+
+            ACTION_LOCAL_COMMAND -> {
+                val cmd = intent.getStringExtra(EXTRA_CMD_ACTION) ?: ""
+                val mins = intent.getIntExtra(EXTRA_CMD_MINUTES, 15)
+                val text = intent.getStringExtra(EXTRA_CMD_TEXT) ?: ""
+                applyCommand(cmd, mins, text, null, null, null, null)
+            }
+
+            ACTION_STOP -> {
+                stopEverything()
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        stopEverything()
+        super.onDestroy()
+    }
+
+    private fun startForegroundWithType(hasProjection: Boolean) {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "KidsTVGuard TV Guard & Cast",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            manager?.createNotificationChannel(channel)
+        }
+
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val remaining = remainingSeconds()
+        val contentText = when {
+            isLocked -> "TV LOCKED • Parent control active"
+            remaining > 0 -> "Timer: ${remaining / 60}m ${remaining % 60}s • Port $STREAM_PORT"
+            casting.get() -> "Live Screen Cast active on port $STREAM_PORT"
+            else -> "TV Guard active on port $STREAM_PORT"
+        }
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        val notification = builder
+            .setContentTitle("KidsTVGuard TV Active")
+            .setContentText(contentText)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fgsType = if (hasProjection || casting.get()) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            startForeground(NOTIF_ID, notification, fgsType)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
+    private fun startProjection(resultCode: Int, data: Intent) {
+        stopProjectionOnly()
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = mpm.getMediaProjection(resultCode, data) ?: return
+            mediaProjection = projection
+
+            projection.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    casting.set(false)
+                    stopProjectionOnly()
+                    publishStatus()
+                }
+            }, mainHandler)
+
+            val (width, height) = when (qualityLevel) {
+                "low" -> 640 to 360
+                "high" -> 1280 to 720
+                else -> 960 to 540
+            }
+            val dpi = resources.displayMetrics.densityDpi
+
+            imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            virtualDisplay = projection.createVirtualDisplay(
+                "KidsTVGuardDisplay",
+                width,
+                height,
+                dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader?.surface,
+                null,
+                mainHandler
+            )
+
+            casting.set(true)
+
+            imageReader?.setOnImageAvailableListener({ reader ->
+                val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                try {
+                    val now = System.currentTimeMillis()
+                    val minIntervalMs = when (qualityLevel) {
+                        "low" -> 220L
+                        "high" -> 90L
+                        else -> 130L
+                    }
+                    if (now - lastFrameCaptureMs < minIntervalMs) {
+                        return@setOnImageAvailableListener
+                    }
+                    lastFrameCaptureMs = now
+
+                    val plane = image.planes[0]
+                    val buffer = plane.buffer
+                    val pixelStride = plane.pixelStride
+                    val rowStride = plane.rowStride
+                    val rowPadding = rowStride - pixelStride * width
+                    val paddedWidth = width + (if (pixelStride > 0) rowPadding / pixelStride else 0)
+
+                    val bitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+                    var cropped: Bitmap? = null
+                    try {
+                        bitmap.copyPixelsFromBuffer(buffer)
+                        cropped = if (paddedWidth != width) {
+                            Bitmap.createBitmap(bitmap, 0, 0, width, height)
+                        } else {
+                            bitmap
+                        }
+
+                        val jpegQuality = when (qualityLevel) {
+                            "low" -> 45
+                            "high" -> 75
+                            else -> 60
+                        }
+                        val out = ByteArrayOutputStream()
+                        cropped.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+                        latestJpeg.set(out.toByteArray())
+
+                        frameCounter++
+                        if (frameCounter % 12 == 0) {
+                            analyzeBitmap(cropped)
+                        }
+                    } finally {
+                        if (cropped != null && cropped !== bitmap) {
+                            cropped.recycle()
+                        }
+                        bitmap.recycle()
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    image.close()
+                }
+            }, mainHandler)
+        } catch (_: Exception) {
+            casting.set(false)
+        }
+    }
+
+    private fun stopProjectionOnly() {
+        casting.set(false)
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
+        virtualDisplay = null
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
+        imageReader = null
+        try {
+            mediaProjection?.stop()
+        } catch (_: Exception) {
+        }
+        mediaProjection = null
+    }
+
+    private fun analyzeBitmap(bitmap: Bitmap) {
+        val stepX = (bitmap.width / 24).coerceAtLeast(1)
+        val stepY = (bitmap.height / 16).coerceAtLeast(1)
+        var totalR = 0L
+        var totalG = 0L
+        var totalB = 0L
+        var count = 0L
+
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val pixel = bitmap.getPixel(x, y)
+                totalR += Color.red(pixel)
+                totalG += Color.green(pixel)
+                totalB += Color.blue(pixel)
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+
+        val avgR = if (count > 0) totalR.toFloat() / count else 0f
+        val avgG = if (count > 0) totalG.toFloat() / count else 0f
+        val avgB = if (count > 0) totalB.toFloat() / count else 0f
+        val brightness = (0.299f * avgR + 0.587f * avgG + 0.114f * avgB) / 255f
+        val blueRatio = avgB / (avgR + avgG + avgB + 1f)
+
+        if (abs(brightness - previousBrightness) > 0.25f) {
+            rapidSceneChanges++
+        }
+        previousBrightness = brightness
+        brightnessPct = (brightness * 100f).roundToInt().coerceIn(0, 100)
+        blueLightPct = (blueRatio * 100f).roundToInt().coerceIn(0, 100)
+        recomputeAiMetrics()
+    }
+
+    private fun isBedtimeNow(): Boolean {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        return if (bedtimeStartHour > bedtimeEndHour) {
+            hour >= bedtimeStartHour || hour < bedtimeEndHour
+        } else {
+            hour in bedtimeStartHour until bedtimeEndHour
+        }
+    }
+
+    private fun recomputeAiMetrics() {
+        val mins = watchedSeconds / 60
+        var strain = 0
+        if (brightnessPct > 72) strain += 25
+        if (blueLightPct > 38) strain += 30
+        strain += (mins / 2).coerceAtMost(45)
+
+        eyeStrainRisk = when {
+            strain >= 70 -> "HIGH"
+            strain >= 40 -> "MODERATE"
+            else -> "LOW"
+        }
+
+        val bedtime = isBedtimeNow()
+        val penalty = (if (bedtime) 20 else 0) +
+            (if (eyeStrainRisk == "HIGH") 20 else if (eyeStrainRisk == "MODERATE") 10 else 0) +
+            (if (rapidSceneChanges > 15) 10 else 0) +
+            (if (mins >= dailyLimitMin) 15 else 0)
+        safetyScore = (100 - penalty).coerceIn(10, 100)
+    }
+
+    private fun buildSummary(): String {
+        val mins = watchedSeconds / 60
+        val parts = mutableListOf(
+            "Watched ${mins}m",
+            "Eye-strain: $eyeStrainRisk"
+        )
+        if (isBedtimeNow()) parts.add("Bedtime alert active")
+        if (rapidSceneChanges > 15) parts.add("Fast scene changes")
+        if (mins >= dailyLimitMin) parts.add("Daily limit reached")
+        return parts.joinToString(" • ")
+    }
+
+    private fun remainingSeconds(): Int {
+        if (timerEndMs <= 0L) return 0
+        val diff = timerEndMs - System.currentTimeMillis()
+        if (diff <= 0L) return 0
+        return ((diff + 999L) / 1000L).toInt()
+    }
+
+    private fun startTickerLoop() {
+        mainHandler.postDelayed(object : Runnable {
+            override fun run() {
+                if (!running.get()) return
+                if (!isLocked) {
+                    watchedSeconds++
+                }
+                if (timerEndMs > 0L && System.currentTimeMillis() >= timerEndMs) {
+                    timerEndMs = 0L
+                    isLocked = true
+                    lastParentMessage = "Time's up! Please turn off the TV and take a break."
+                    bringLockScreenToFront()
+                }
+                recomputeAiMetrics()
+                publishStatus()
+                if (watchedSeconds % 5 == 0 || isLocked) {
+                    startForegroundWithType(casting.get())
+                }
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }, 1000L)
+    }
+
+    private fun bringLockScreenToFront() {
+        try {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startHttpServer() {
+        executor.execute {
+            try {
+                serverSocket = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(STREAM_PORT))
+                }
+                while (running.get()) {
+                    val socket = serverSocket?.accept() ?: break
+                    executor.execute { handleClient(socket) }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun startDiscoveryServer() {
+        executor.execute {
+            try {
+                discoverySocket = DatagramSocket(DISCOVERY_PORT).apply {
+                    broadcast = true
+                }
+                val buf = ByteArray(512)
+                while (running.get()) {
+                    val packet = DatagramPacket(buf, buf.size)
+                    discoverySocket?.receive(packet) ?: break
+                    val msg = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
+                    if (msg.startsWith("KIDSTVGUARD_DISCOVER")) {
+                        val replyJson = JSONObject().apply {
+                            put("app", "KidsTVGuard")
+                            put("port", STREAM_PORT)
+                            put("deviceName", Build.MODEL ?: "Android TV")
+                            put("pairingCode", pairingCode)
+                            put("casting", casting.get())
+                            put("locked", isLocked)
+                        }.toString().toByteArray(Charsets.UTF_8)
+                        val reply = DatagramPacket(
+                            replyJson,
+                            replyJson.size,
+                            packet.address,
+                            packet.port
+                        )
+                        discoverySocket?.send(reply)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun handleClient(socket: Socket) {
+        socket.use { s ->
+            s.soTimeout = 10000
+            val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+            val requestLine = reader.readLine() ?: return
+            // Drain HTTP headers
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+
+            val parts = requestLine.split(" ")
+            val fullPath = if (parts.size >= 2) parts[1] else "/"
+            val path = fullPath.substringBefore("?")
+            val out = s.getOutputStream()
+
+            when (path) {
+                "/stream" -> serveMjpeg(out)
+                "/frame", "/snapshot.jpg" -> serveSnapshot(out)
+                "/status" -> serveStatus(out)
+                "/command" -> handleHttpCommand(fullPath, out)
+                else -> serveOk(out, "KidsTVGuard Flutter TV Client Running")
+            }
+        }
+    }
+
+    private fun buildPlaceholderJpeg(): ByteArray {
+        val w = 640
+        val h = 360
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.parseColor("#0B1120"))
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#38BDF8")
+            textSize = 28f
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CBD5E1")
+            textSize = 18f
+            textAlign = Paint.Align.CENTER
+        }
+
+        if (isLocked) {
+            canvas.drawColor(Color.parseColor("#450A0A"))
+            titlePaint.color = Color.parseColor("#FCA5A5")
+            canvas.drawText("TV LOCKED BY PARENT / TIMER", w / 2f, h / 2f - 10f, titlePaint)
+            canvas.drawText(lastParentMessage.take(48), w / 2f, h / 2f + 26f, subPaint)
+        } else {
+            canvas.drawText("KidsTVGuard TV Connected", w / 2f, h / 2f - 18f, titlePaint)
+            canvas.drawText("Enable 'Screen Cast' on TV to mirror display", w / 2f, h / 2f + 18f, subPaint)
+        }
+
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    private fun serveMjpeg(out: OutputStream) {
+        val header = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+                "Pragma: no-cache\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Connection: close\r\n" +
+                "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
+            ).toByteArray()
+        out.write(header)
+        out.flush()
+
+        while (running.get()) {
+            try {
+                val jpeg = latestJpeg.get() ?: buildPlaceholderJpeg()
+                val frameHeader = (
+                    "--frame\r\n" +
+                        "Content-Type: image/jpeg\r\n" +
+                        "Content-Length: ${jpeg.size}\r\n\r\n"
+                    ).toByteArray()
+                out.write(frameHeader)
+                out.write(jpeg)
+                out.write("\r\n".toByteArray())
+                out.flush()
+                val sleepMs = when (qualityLevel) {
+                    "low" -> 220L
+                    "high" -> 100L
+                    else -> 140L
+                }
+                Thread.sleep(sleepMs)
+            } catch (_: Exception) {
+                break
+            }
+        }
+    }
+
+    private fun serveSnapshot(out: OutputStream) {
+        val jpeg = latestJpeg.get() ?: buildPlaceholderJpeg()
+        val resp = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: image/jpeg\r\n" +
+                "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Content-Length: ${jpeg.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray()
+        out.write(resp)
+        out.write(jpeg)
+        out.flush()
+    }
+
+    private fun buildStatusJson(): String {
+        return JSONObject().apply {
+            put("streaming", running.get())
+            put("casting", casting.get())
+            put("locked", isLocked)
+            put("timerRemainingSec", remainingSeconds())
+            put("timerTotalSec", timerTotalSec)
+            put("watchedSeconds", watchedSeconds)
+            put("safetyScore", safetyScore)
+            put("eyeStrainRisk", eyeStrainRisk)
+            put("bedtimeAlert", isBedtimeNow())
+            put("brightnessPct", brightnessPct)
+            put("blueLightPct", blueLightPct)
+            put("rapidSceneChanges", rapidSceneChanges)
+            put("summary", buildSummary())
+            put("message", lastParentMessage)
+            put("deviceName", Build.MODEL ?: "Android TV")
+            put("pairingCode", pairingCode)
+            put("quality", qualityLevel)
+            put("bedtimeStartHour", bedtimeStartHour)
+            put("bedtimeEndHour", bedtimeEndHour)
+            put("dailyLimitMin", dailyLimitMin)
+        }.toString()
+    }
+
+    private fun serveStatus(out: OutputStream) {
+        serveJson(out, buildStatusJson())
+    }
+
+    private fun handleHttpCommand(fullPath: String, out: OutputStream) {
+        val query = fullPath.substringAfter("?", "")
+        val params = query.split("&").mapNotNull {
+            val kv = it.split("=", limit = 2)
+            if (kv.size == 2) {
+                kv[0] to URLDecoder.decode(kv[1], "UTF-8")
+            } else null
+        }.toMap()
+
+        val action = params["action"] ?: ""
+        val minutes = params["minutes"]?.toIntOrNull() ?: 15
+        val text = params["text"]
+        val quality = params["level"]
+        val bStart = params["bedtimeStart"]?.toIntOrNull()
+        val bEnd = params["bedtimeEnd"]?.toIntOrNull()
+        val dLimit = params["dailyLimit"]?.toIntOrNull()
+
+        val ok = applyCommand(action, minutes, text, quality, bStart, bEnd, dLimit)
+        serveJson(
+            out,
+            JSONObject().apply {
+                put("ok", ok)
+                put("action", action)
+                put("timerRemainingSec", remainingSeconds())
+                put("locked", isLocked)
+            }.toString()
+        )
+    }
+
+    private fun applyCommand(
+        action: String,
+        minutes: Int,
+        text: String?,
+        quality: String?,
+        bStart: Int?,
+        bEnd: Int?,
+        dLimit: Int?
+    ): Boolean {
+        var handled = true
+        when (action) {
+            "stop" -> {
+                isLocked = true
+                lastParentMessage = "TV streaming stopped by parent."
+                bringLockScreenToFront()
+            }
+            "start" -> {
+                isLocked = false
+                lastParentMessage = "TV viewing unlocked by parent."
+            }
+            "timer" -> {
+                val clamped = minutes.coerceIn(1, 360)
+                timerTotalSec = clamped * 60
+                timerEndMs = System.currentTimeMillis() + clamped * 60_000L
+                isLocked = false
+                lastParentMessage = "Parent set a $clamped-minute TV timer."
+            }
+            "add_time" -> {
+                val addMins = minutes.coerceIn(1, 120)
+                val base = if (timerEndMs > System.currentTimeMillis()) timerEndMs else System.currentTimeMillis()
+                timerEndMs = base + addMins * 60_000L
+                timerTotalSec += addMins * 60
+                isLocked = false
+                lastParentMessage = "Parent added +$addMins minutes."
+            }
+            "cancel_timer" -> {
+                timerEndMs = 0L
+                timerTotalSec = 0
+                lastParentMessage = "TV timer cleared by parent."
+            }
+            "message" -> {
+                lastParentMessage = if (!text.isNullOrBlank()) text else "Time for a short break!"
+            }
+            "quality" -> {
+                if (quality == "low" || quality == "medium" || quality == "high") {
+                    qualityLevel = quality
+                    // Restart virtual display resolution if casting
+                    if (casting.get()) {
+                        // Resolution will update on next projection start; FPS/JPEG updates immediately
+                    }
+                }
+            }
+            "settings" -> {
+                if (bStart != null && bStart in 0..23) bedtimeStartHour = bStart
+                if (bEnd != null && bEnd in 0..23) bedtimeEndHour = bEnd
+                if (dLimit != null && dLimit in 15..600) dailyLimitMin = dLimit
+                recomputeAiMetrics()
+            }
+            "ping" -> {
+                // No-op health check
+            }
+            else -> handled = false
+        }
+        publishStatus()
+        startForegroundWithType(casting.get())
+        return handled
+    }
+
+    private fun publishStatus() {
+        val json = buildStatusJson()
+        latestStatusJson = json
+        val intent = Intent(BROADCAST_STATUS).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_JSON, json)
+        }
+        sendBroadcast(intent)
+    }
+
+    private fun serveJson(out: OutputStream, json: String) {
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        val resp = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Cache-Control: no-cache\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray()
+        out.write(resp)
+        out.write(bytes)
+        out.flush()
+    }
+
+    private fun serveOk(out: OutputStream, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val resp = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: text/plain\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray()
+        out.write(resp)
+        out.write(bytes)
+        out.flush()
+    }
+
+    private fun stopEverything() {
+        running.set(false)
+        isServiceRunning = false
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
+        try {
+            discoverySocket?.close()
+        } catch (_: Exception) {
+        }
+        discoverySocket = null
+        stopProjectionOnly()
+        publishStatus()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+    }
+}

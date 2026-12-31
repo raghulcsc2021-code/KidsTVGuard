@@ -3,7 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 
 void main() {
   runApp(const KidsTvGuardTvApp());
@@ -38,23 +39,36 @@ class TvClientHomePage extends StatefulWidget {
 
 class _TvClientHomePageState extends State<TvClientHomePage> {
   static const int _port = 8080;
+  static const MethodChannel _castChannel =
+      MethodChannel('com.kidstvguard.flutter.tv_client/cast');
+  static const EventChannel _eventChannel =
+      EventChannel('com.kidstvguard.flutter.tv_client/events');
 
-  HttpServer? _server;
-  Timer? _tickTimer;
+  StreamSubscription<dynamic>? _eventSub;
   String _ipAddress = '0.0.0.0';
   String _pairingCode = '';
   bool _running = false;
+  bool _casting = false;
   bool _locked = false;
   int _timerRemainingSec = 0;
+  int _timerTotalSec = 0;
   int _watchedSeconds = 0;
+  int _safetyScore = 100;
+  int _brightnessPct = 55;
+  int _blueLightPct = 34;
+  bool _bedtimeAlert = false;
+  String _eyeStrainRisk = 'LOW';
+  String _aiSummary = 'Watched 0m • Eye-strain: LOW';
   String _parentMessage = 'Messages from parent phone will appear here.';
-  String _statusText = 'Idle - Ready to start TV Guard';
+  String _statusText = 'Idle - Ready to start TV Guard & Screen Cast';
 
   @override
   void initState() {
     super.initState();
     _pairingCode = (100000 + Random().nextInt(899999)).toString();
     _loadLocalIp();
+    _listenServiceEvents();
+    _syncInitialServiceState();
   }
 
   Future<void> _loadLocalIp() async {
@@ -64,255 +78,553 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         includeLoopback: false,
       );
       for (final iface in interfaces) {
-        if (iface.addresses.isNotEmpty) {
-          setState(() => _ipAddress = iface.addresses.first.address);
-          return;
+        for (final addr in iface.addresses) {
+          if (!addr.isLoopback && !addr.address.startsWith('169.254.')) {
+            if (!mounted) return;
+            setState(() => _ipAddress = addr.address);
+            return;
+          }
         }
       }
     } catch (_) {}
   }
 
-  int get _aiSafetyScore {
-    final hour = DateTime.now().hour;
-    final bedtime = hour >= 21 || hour < 6;
-    final watchPenalty = (_watchedSeconds ~/ 600) * 10; // -10 per 10m
-    final score = 100 - (bedtime ? 20 : 0) - watchPenalty - (_locked ? 0 : 0);
-    return score.clamp(10, 100);
-  }
-
-  String get _eyeStrainRisk {
-    final mins = _watchedSeconds ~/ 60;
-    if (mins >= 45) return 'HIGH';
-    if (mins >= 20) return 'MODERATE';
-    return 'LOW';
-  }
-
-  bool get _bedtimeAlert {
-    final hour = DateTime.now().hour;
-    return hour >= 21 || hour < 6;
-  }
-
-  String get _aiSummary {
-    final mins = _watchedSeconds ~/ 60;
-    final parts = <String>[
-      'Watched ${mins}m',
-      'Eye-strain: $_eyeStrainRisk',
-      if (_bedtimeAlert) 'Bedtime alert active',
-    ];
-    return parts.join(' • ');
-  }
-
-  Future<void> _startGuard() async {
-    if (_running) return;
+  void _listenServiceEvents() {
     try {
-      _server = await HttpServer.bind(InternetAddress.anyIPv4, _port, shared: true);
-      _running = true;
-      _locked = false;
-      _watchedSeconds = 0;
-      setState(() => _statusText = 'TV Guard active on port $_port');
-
-      _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!_running) return;
-        setState(() {
-          if (!_locked) _watchedSeconds++;
-          if (_timerRemainingSec > 0) {
-            _timerRemainingSec--;
-            if (_timerRemainingSec == 0) {
-              _locked = true;
-              _parentMessage = "Time's up! Please turn off the TV and take a break.";
-              _statusText = 'LOCKED - Timer expired';
-            }
+      _eventSub = _eventChannel.receiveBroadcastStream().listen(
+        (dynamic event) {
+          if (event is String && event.isNotEmpty) {
+            _applyStatusJson(event);
           }
-        });
-      });
+        },
+        onError: (_) {},
+      );
+    } catch (_) {}
+  }
 
-      _server!.listen(_handleRequest);
+  Future<void> _syncInitialServiceState() async {
+    try {
+      final res = await _castChannel.invokeMapMethod<String, dynamic>('getStatus');
+      if (res != null && res['running'] == true) {
+        final jsonStr = res['json'] as String? ?? '{}';
+        _applyStatusJson(jsonStr);
+      }
+    } catch (_) {}
+  }
+
+  void _applyStatusJson(String jsonStr) {
+    try {
+      final data = jsonDecode(jsonStr);
+      if (data is! Map<String, dynamic> || data.isEmpty) return;
+      if (!mounted) return;
+      setState(() {
+        _running = (data['streaming'] as bool?) ?? _running;
+        _casting = (data['casting'] as bool?) ?? _casting;
+        _locked = (data['locked'] as bool?) ?? false;
+        _timerRemainingSec = (data['timerRemainingSec'] as num?)?.toInt() ?? 0;
+        _timerTotalSec = (data['timerTotalSec'] as num?)?.toInt() ?? 0;
+        _watchedSeconds = (data['watchedSeconds'] as num?)?.toInt() ?? 0;
+        _safetyScore = (data['safetyScore'] as num?)?.toInt() ?? 100;
+        _brightnessPct = (data['brightnessPct'] as num?)?.toInt() ?? 55;
+        _blueLightPct = (data['blueLightPct'] as num?)?.toInt() ?? 34;
+        _bedtimeAlert = (data['bedtimeAlert'] as bool?) ?? false;
+        _eyeStrainRisk = (data['eyeStrainRisk'] as String?) ?? 'LOW';
+        _aiSummary = (data['summary'] as String?) ?? _aiSummary;
+        _parentMessage = (data['message'] as String?) ?? _parentMessage;
+        final code = data['pairingCode'] as String?;
+        if (code != null && code.isNotEmpty) {
+          _pairingCode = code;
+        }
+        if (!_running) {
+          _statusText = 'Stopped - TV Guard idle';
+        } else if (_locked) {
+          _statusText = 'LOCKED - Waiting for parent unlock';
+        } else if (_casting) {
+          _statusText = 'Live Screen Cast & Guard active on port $_port';
+        } else {
+          _statusText = 'TV Guard active (Screen Cast paused) on port $_port';
+        }
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _startGuard({bool requestCast = true}) async {
+    try {
+      final res = await _castChannel.invokeMapMethod<String, dynamic>(
+        'startGuard',
+        {
+          'pairingCode': _pairingCode,
+          'requestCast': requestCast,
+        },
+      );
+      if (!mounted) return;
+      final started = res?['started'] == true;
+      final casting = res?['casting'] == true;
+      setState(() {
+        _running = started;
+        _casting = casting;
+        _statusText = casting
+            ? 'Live Screen Cast & Guard active on port $_port'
+            : 'TV Guard active (grant Screen Cast to mirror display)';
+      });
     } catch (e) {
-      setState(() => _statusText = 'Failed to start server: $e');
+      if (!mounted) return;
+      setState(() => _statusText = 'Failed to start TV Guard: $e');
+    }
+  }
+
+  Future<void> _enableScreenCast() async {
+    try {
+      final res = await _castChannel.invokeMapMethod<String, dynamic>('enableScreenCast');
+      if (!mounted) return;
+      final casting = res?['casting'] == true;
+      setState(() {
+        _casting = casting;
+        _statusText = casting
+            ? 'Live Screen Cast & Guard active on port $_port'
+            : 'Screen Cast permission not granted';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _statusText = 'Screen Cast error: $e');
     }
   }
 
   Future<void> _stopGuard() async {
-    _running = false;
-    _tickTimer?.cancel();
-    await _server?.close(force: true);
-    _server = null;
-    setState(() {
-      _statusText = 'Stopped - TV Guard idle';
-    });
+    try {
+      await _castChannel.invokeMethod('stopGuard');
+      if (!mounted) return;
+      setState(() {
+        _running = false;
+        _casting = false;
+        _locked = false;
+        _timerRemainingSec = 0;
+        _statusText = 'Stopped - TV Guard idle';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _statusText = 'Error stopping: $e');
+    }
   }
 
-  Future<void> _handleRequest(HttpRequest request) async {
-    request.response.headers.add('Access-Control-Allow-Origin', '*');
-    final path = request.uri.path;
-
-    if (path == '/status') {
-      final payload = jsonEncode({
-        'streaming': _running,
-        'locked': _locked,
-        'timerRemainingSec': _timerRemainingSec,
-        'safetyScore': _aiSafetyScore,
-        'eyeStrainRisk': _eyeStrainRisk,
-        'bedtimeAlert': _bedtimeAlert,
-        'brightnessPct': 58,
-        'blueLightPct': 36,
-        'summary': _aiSummary,
-        'message': _parentMessage,
+  Future<void> _sendLocalCommand(String action, {int minutes = 15, String text = ''}) async {
+    try {
+      await _castChannel.invokeMethod('sendLocalCommand', {
+        'action': action,
+        'minutes': minutes,
+        'text': text,
       });
-      request.response.headers.contentType = ContentType.json;
-      request.response.write(payload);
-    } else if (path == '/command') {
-      final action = request.uri.queryParameters['action'] ?? '';
-      if (action == 'stop') {
-        setState(() {
-          _locked = true;
-          _parentMessage = 'TV streaming stopped by parent.';
-          _statusText = 'LOCKED by parent phone';
-        });
-      } else if (action == 'start') {
-        setState(() {
-          _locked = false;
-          _parentMessage = 'TV viewing unlocked by parent.';
-          _statusText = 'TV Guard active on port $_port';
-        });
-      } else if (action == 'timer') {
-        final mins = int.tryParse(request.uri.queryParameters['minutes'] ?? '15') ?? 15;
-        setState(() {
-          _timerRemainingSec = mins * 60;
-          _locked = false;
-          _parentMessage = 'Parent set a $mins-minute TV timer.';
-          _statusText = 'Timer active: ${mins}m';
-        });
-      } else if (action == 'message') {
-        final text = request.uri.queryParameters['text'] ?? 'Time for a break!';
-        setState(() => _parentMessage = text);
-      }
-      request.response.headers.contentType = ContentType.json;
-      request.response.write(jsonEncode({'ok': true, 'action': action}));
-    } else {
-      request.response.headers.contentType = ContentType.text;
-      request.response.write('KidsTVGuard Flutter TV Client Running');
+    } catch (_) {}
+  }
+
+  Future<void> _showParentUnlockDialog() async {
+    final controller = TextEditingController();
+    final unlocked = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E293B),
+        title: const Text('Parent Unlock'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Enter the 6-digit Pairing Code shown on the TV setup screen to unlock:',
+              style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              keyboardType: TextInputType.number,
+              obscureText: true,
+              decoration: const InputDecoration(
+                hintText: '6-digit code',
+                filled: true,
+                fillColor: Color(0xFF0F172A),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.pop(ctx, controller.text.trim() == _pairingCode);
+            },
+            child: const Text('Unlock'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+
+    if (unlocked == true) {
+      await _sendLocalCommand('start');
+    } else if (unlocked == false && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Incorrect pairing code')),
+      );
     }
-    await request.response.close();
+  }
+
+  String _formatDuration(int totalSeconds) {
+    final hrs = totalSeconds ~/ 3600;
+    final mins = (totalSeconds % 3600) ~/ 60;
+    final secs = totalSeconds % 60;
+    if (hrs > 0) {
+      return '${hrs}h ${mins.toString().padLeft(2, '0')}m ${secs.toString().padLeft(2, '0')}s';
+    }
+    return '${mins.toString().padLeft(2, '0')}m ${secs.toString().padLeft(2, '0')}s';
   }
 
   @override
   void dispose() {
-    _tickTimer?.cancel();
-    _server?.close(force: true);
+    _eventSub?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final timerLabel = _timerRemainingSec > 0
-        ? '${_timerRemainingSec ~/ 60}m ${_timerRemainingSec % 60}s remaining'
+        ? '${_formatDuration(_timerRemainingSec)} remaining'
         : (_locked ? 'LOCKED' : 'No limit active');
+    final progress = (_timerTotalSec > 0 && _timerRemainingSec > 0)
+        ? (_timerRemainingSec / _timerTotalSec).clamp(0.0, 1.0)
+        : 0.0;
 
     return Scaffold(
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'KidsTVGuard TV Client (Flutter)',
-                  style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 4),
-                const Text(
-                  'TV Box Companion • Remote Timer • On-Device AI Safety Guard',
-                  style: TextStyle(color: Color(0xFF94A3B8)),
-                ),
-                const SizedBox(height: 20),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(20),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1E293B),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+        child: Stack(
+          children: [
+            SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     children: [
-                      Text(
-                        'Endpoint: http://$_ipAddress:$_port',
-                        style: const TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF38BDF8),
+                      const Icon(Icons.tv_rounded, color: Color(0xFF38BDF8), size: 32),
+                      const SizedBox(width: 12),
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'KidsTVGuard TV Client',
+                              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+                            ),
+                            Text(
+                              'Live Screen Cast • Background Timer • On-Device AI Safety',
+                              style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                            ),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: 6),
-                      Text('Pairing Code: $_pairingCode', style: const TextStyle(fontSize: 16)),
-                      const SizedBox(height: 10),
-                      Text(
-                        _statusText,
-                        style: TextStyle(
-                          fontSize: 15,
-                          color: _locked ? const Color(0xFFF87171) : const Color(0xFF22C55E),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'TV Timer: $timerLabel',
-                        style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 15),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'AI Safety: $_aiSafetyScore/100 • $_aiSummary',
-                        style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 14),
+                      _StatusChip(
+                        label: _casting ? 'CASTING LIVE' : (_running ? 'GUARD ON' : 'IDLE'),
+                        color: _casting
+                            ? const Color(0xFF22C55E)
+                            : (_running ? const Color(0xFFF59E0B) : const Color(0xFF64748B)),
                       ),
                     ],
                   ),
-                ),
-                const SizedBox(height: 20),
-                Row(
-                  children: [
-                    Expanded(
-                      child: ElevatedButton(
-                        onPressed: _running ? null : _startGuard,
+                  const SizedBox(height: 20),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(20),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1E293B),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: _casting ? const Color(0xFF0284C7) : const Color(0xFF334155),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'http://$_ipAddress:$_port',
+                                style: const TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF38BDF8),
+                                ),
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0F172A),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                'PIN: $_pairingCode',
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 2,
+                                  color: Color(0xFFFDE68A),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          _statusText,
+                          style: TextStyle(
+                            fontSize: 15,
+                            color: _locked ? const Color(0xFFF87171) : const Color(0xFF22C55E),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            const Icon(Icons.timer_outlined, color: Color(0xFFFBBF24), size: 18),
+                            const SizedBox(width: 8),
+                            Text(
+                              'TV Timer: $timerLabel',
+                              style: const TextStyle(
+                                color: Color(0xFFFBBF24),
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (_timerRemainingSec > 0) ...[
+                          const SizedBox(height: 8),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: LinearProgressIndicator(
+                              value: progress,
+                              minHeight: 8,
+                              backgroundColor: const Color(0xFF0F172A),
+                              valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFFFBBF24)),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 8,
+                          children: [
+                            _MetricPill(label: 'AI Score', value: '$_safetyScore/100'),
+                            _MetricPill(label: 'Eye Strain', value: _eyeStrainRisk),
+                            _MetricPill(label: 'Brightness', value: '$_brightnessPct%'),
+                            _MetricPill(label: 'Blue Light', value: '$_blueLightPct%'),
+                            _MetricPill(
+                              label: 'Watched',
+                              value: '${_watchedSeconds ~/ 60}m',
+                            ),
+                            if (_bedtimeAlert)
+                              const _MetricPill(
+                                label: 'Bedtime',
+                                value: 'ALERT',
+                                highlight: Color(0xFFF87171),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          _aiSummary,
+                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 12,
+                    children: [
+                      ElevatedButton.icon(
+                        onPressed: _running ? null : () => _startGuard(requestCast: true),
+                        icon: const Icon(Icons.cast_connected),
+                        label: const Text('Start TV Guard & Cast'),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFF0284C7),
-                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
                         ),
-                        child: const Text('Start TV Guard'),
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: ElevatedButton(
+                      if (_running && !_casting)
+                        ElevatedButton.icon(
+                          onPressed: _enableScreenCast,
+                          icon: const Icon(Icons.screen_share),
+                          label: const Text('Enable Screen Cast'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF16A34A),
+                            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                          ),
+                        ),
+                      ElevatedButton.icon(
                         onPressed: _running ? _stopGuard : null,
+                        icon: const Icon(Icons.stop_circle_outlined),
+                        label: const Text('Stop TV Guard'),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFFDC2626),
-                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
                         ),
-                        child: const Text('Stop TV Guard'),
                       ),
+                    ],
+                  ),
+                  if (_running) ...[
+                    const SizedBox(height: 16),
+                    const Text(
+                      'Quick TV Timer (Local)',
+                      style: TextStyle(fontSize: 14, color: Color(0xFF94A3B8)),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton(
+                          onPressed: () => _sendLocalCommand('timer', minutes: 15),
+                          child: const Text('15m'),
+                        ),
+                        OutlinedButton(
+                          onPressed: () => _sendLocalCommand('timer', minutes: 30),
+                          child: const Text('30m'),
+                        ),
+                        OutlinedButton(
+                          onPressed: () => _sendLocalCommand('timer', minutes: 45),
+                          child: const Text('45m'),
+                        ),
+                        OutlinedButton(
+                          onPressed: () => _sendLocalCommand('cancel_timer'),
+                          child: const Text('Clear Timer'),
+                        ),
+                      ],
                     ),
                   ],
-                ),
-                const SizedBox(height: 18),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: _locked ? const Color(0xFF450A0A) : const Color(0xFF0F172A),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: _locked ? const Color(0xFFEF4444) : const Color(0xFF334155),
+                  const SizedBox(height: 18),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0F172A),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFF334155)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.message_outlined, color: Color(0xFFFDE68A)),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'Parent Message: $_parentMessage',
+                            style: const TextStyle(color: Color(0xFFFDE68A), fontSize: 15),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  child: Text(
-                    'Parent Message: $_parentMessage',
-                    style: const TextStyle(color: Color(0xFFFDE68A), fontSize: 15),
+                ],
+              ),
+            ),
+            if (_locked)
+              Positioned.fill(
+                child: Container(
+                  color: const Color(0xF5450A0A),
+                  padding: const EdgeInsets.all(32),
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.lock_clock, size: 72, color: Color(0xFFFCA5A5)),
+                        const SizedBox(height: 16),
+                        const Text(
+                          'TV TIME IS UP!',
+                          style: TextStyle(
+                            fontSize: 32,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.white,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          _parentMessage,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 18, color: Color(0xFFFDE68A)),
+                        ),
+                        const SizedBox(height: 24),
+                        ElevatedButton.icon(
+                          onPressed: _showParentUnlockDialog,
+                          icon: const Icon(Icons.lock_open),
+                          label: const Text('Parent Unlock (Enter PIN)'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF0284C7),
+                            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ],
-            ),
-          ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _StatusChip extends StatelessWidget {
+  const _StatusChip({required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.18),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 12),
+      ),
+    );
+  }
+}
+
+class _MetricPill extends StatelessWidget {
+  const _MetricPill({
+    required this.label,
+    required this.value,
+    this.highlight,
+  });
+
+  final String label;
+  final String value;
+  final Color? highlight;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F172A),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        '$label: $value',
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: highlight ?? const Color(0xFFE2E8F0),
         ),
       ),
     );
