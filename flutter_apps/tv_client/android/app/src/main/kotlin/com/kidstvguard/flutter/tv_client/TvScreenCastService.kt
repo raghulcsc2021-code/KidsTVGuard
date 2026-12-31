@@ -891,14 +891,9 @@ class TvScreenCastService : Service() {
                         lastSentSeq = currentSeq
                         lastSentTimeMs = now
                         writeWsBinaryFrame(out, jpeg)
-                    } else if (jpeg == null) {
-                        lastSentTimeMs = now
-                        writeWsBinaryFrame(out, buildPlaceholderJpeg())
-                        Thread.sleep(400L)
                     }
                 } else {
-                    writeWsBinaryFrame(out, buildPlaceholderJpeg())
-                    Thread.sleep(500L)
+                    Thread.sleep(300L)
                 }
             } catch (_: Exception) {
                 break
@@ -963,44 +958,6 @@ class TvScreenCastService : Service() {
         }
     }
 
-    private fun buildPlaceholderJpeg(): ByteArray {
-        val w = 640
-        val h = 360
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        canvas.drawColor(Color.parseColor("#0B1120"))
-
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#38BDF8")
-            textSize = 26f
-            textAlign = Paint.Align.CENTER
-            isFakeBoldText = true
-        }
-        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CBD5E1")
-            textSize = 17f
-            textAlign = Paint.Align.CENTER
-        }
-
-        if (isLocked) {
-            canvas.drawColor(Color.parseColor("#450A0A"))
-            titlePaint.color = Color.parseColor("#FCA5A5")
-            canvas.drawText("TV LOCKED BY PARENT", w / 2f, h / 2f - 10f, titlePaint)
-            canvas.drawText(lastParentMessage.take(48), w / 2f, h / 2f + 26f, subPaint)
-        } else {
-            val rem = remainingSeconds()
-            val timerInfo = if (rem > 0) "Timer: ${rem / 60}m ${rem % 60}s" else "No active timer"
-            canvas.drawText("KidsTVGuard Virtual TV Active", w / 2f, h / 2f - 40f, titlePaint)
-            canvas.drawText("Room: $roomCode  •  AI Safety: $safetyScore/100  •  $timerInfo", w / 2f, h / 2f, subPaint)
-            canvas.drawText("Tap 'Tap to Request TV Cast' below to mirror live video", w / 2f, h / 2f + 38f, subPaint)
-        }
-
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
-        bmp.recycle()
-        return out.toByteArray()
-    }
-
     private fun serveMjpeg(out: OutputStream) {
         val header = (
             "HTTP/1.1 200 OK\r\n" +
@@ -1030,14 +987,9 @@ class TvScreenCastService : Service() {
                         lastSentSeq = currentSeq
                         lastSentTimeMs = now
                         writeMjpegFrame(out, jpeg)
-                    } else if (jpeg == null) {
-                        lastSentTimeMs = now
-                        writeMjpegFrame(out, buildPlaceholderJpeg())
-                        Thread.sleep(400L)
                     }
                 } else {
-                    writeMjpegFrame(out, buildPlaceholderJpeg())
-                    Thread.sleep(500L)
+                    Thread.sleep(300L)
                 }
             } catch (_: Exception) {
                 break
@@ -1058,7 +1010,12 @@ class TvScreenCastService : Service() {
     }
 
     private fun serveSnapshot(out: OutputStream) {
-        val jpeg = latestJpeg.get() ?: buildPlaceholderJpeg()
+        val jpeg = latestJpeg.get()
+        if (jpeg == null) {
+            out.write("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n".toByteArray())
+            out.flush()
+            return
+        }
         val resp = (
             "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: image/jpeg\r\n" +
@@ -1270,9 +1227,6 @@ class TvScreenCastService : Service() {
             lastRelayStatusMs = now
             executor.execute {
                 mqttRelay?.publishStatus(json)
-                if (!casting.get()) {
-                    mqttRelay?.publishFrame(buildPlaceholderJpeg())
-                }
             }
         }
     }

@@ -241,10 +241,6 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun launchProjectionAfterPermissions() {
-        if (requestRequiredPermissionsIfNeeded()) {
-            pendingProjectionAfterPerm = true
-            return
-        }
         launchMediaProjectionIntentNow()
     }
 
