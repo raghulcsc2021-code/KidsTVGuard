@@ -65,6 +65,9 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
   String _aiSummary = 'Watched 0m • Eye-strain: LOW';
   String _parentMessage = 'Messages from parent phone will appear here.';
   String _statusText = 'Idle - Ready to start TV Guard & Screen Cast';
+  int _lastMessageTs = 0;
+  bool _showCenteredMessage = false;
+  Timer? _messageHideTimer;
 
   @override
   void initState() {
@@ -111,6 +114,9 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
       if (res != null && res['running'] == true) {
         final jsonStr = res['json'] as String? ?? '{}';
         _applyStatusJson(jsonStr);
+        if (!_casting && mounted) {
+          await _enableScreenCast();
+        }
       } else if (res != null && res['running'] == false && mounted) {
         await _startGuard(requestCast: true);
       }
@@ -122,6 +128,7 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
       final data = jsonDecode(jsonStr);
       if (data is! Map<String, dynamic> || data.isEmpty) return;
       if (!mounted) return;
+      final msgTs = (data['messageTimestampMs'] as num?)?.toInt() ?? 0;
       setState(() {
         _running = (data['streaming'] as bool?) ?? _running;
         _casting = (data['casting'] as bool?) ?? _casting;
@@ -138,6 +145,14 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         _eyeStrainRisk = (data['eyeStrainRisk'] as String?) ?? 'LOW';
         _aiSummary = (data['summary'] as String?) ?? _aiSummary;
         _parentMessage = (data['message'] as String?) ?? _parentMessage;
+        if (msgTs > 0 && msgTs != _lastMessageTs) {
+          _lastMessageTs = msgTs;
+          _showCenteredMessage = true;
+          _messageHideTimer?.cancel();
+          _messageHideTimer = Timer(const Duration(seconds: 15), () {
+            if (mounted) setState(() => _showCenteredMessage = false);
+          });
+        }
         _ipv6Address = (data['ipv6Address'] as String?) ?? _ipv6Address;
         _publicIp = (data['publicIp'] as String?) ?? _publicIp;
         _upnpMapped = (data['upnpMapped'] as bool?) ?? _upnpMapped;
@@ -238,6 +253,7 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
 
   @override
   void dispose() {
+    _messageHideTimer?.cancel();
     _eventSub?.cancel();
     super.dispose();
   }
@@ -547,6 +563,62 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
                   ],
                 ),
               ),
+              if (_showCenteredMessage && !_locked)
+                Positioned.fill(
+                  child: Container(
+                    color: const Color(0xAA000000),
+                    padding: const EdgeInsets.all(32),
+                    child: Center(
+                      child: Container(
+                        constraints: const BoxConstraints(maxWidth: 560),
+                        padding: const EdgeInsets.all(28),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1E293B),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: const Color(0xFFFBBF24), width: 2.5),
+                          boxShadow: const [
+                            BoxShadow(color: Colors.black54, blurRadius: 24),
+                          ],
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.campaign, size: 52, color: Color(0xFFFBBF24)),
+                            const SizedBox(height: 12),
+                            const Text(
+                              'MESSAGE FROM PARENT',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 1.5,
+                                color: Color(0xFF38BDF8),
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            Text(
+                              _parentMessage,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 28,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const SizedBox(height: 20),
+                            ElevatedButton(
+                              onPressed: () => setState(() => _showCenteredMessage = false),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFF0284C7),
+                                padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 12),
+                              ),
+                              child: const Text('OK, Got It'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (_locked)
                 Positioned.fill(
                   child: AbsorbPointer(

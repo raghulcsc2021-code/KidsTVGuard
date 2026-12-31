@@ -117,6 +117,7 @@ class TvScreenCastService : Service() {
     @Volatile private var isLocked: Boolean = false
     @Volatile private var watchedSeconds: Int = 0
     @Volatile private var lastParentMessage: String = "Messages from parent phone will appear here."
+    @Volatile private var messageTimestampMs: Long = 0L
     @Volatile private var qualityLevel: String = "medium"
     @Volatile private var bedtimeStartHour: Int = 21
     @Volatile private var bedtimeEndHour: Int = 6
@@ -899,6 +900,7 @@ class TvScreenCastService : Service() {
             put("rapidSceneChanges", rapidSceneChanges)
             put("summary", buildSummary())
             put("message", lastParentMessage)
+            put("messageTimestampMs", messageTimestampMs)
             put("deviceName", Build.MODEL ?: "Android TV")
             put("quality", qualityLevel)
             put("bedtimeStartHour", bedtimeStartHour)
@@ -993,7 +995,9 @@ class TvScreenCastService : Service() {
             "message" -> {
                 val msg = if (!text.isNullOrBlank()) text else "Time for a short break!"
                 lastParentMessage = msg
+                messageTimestampMs = System.currentTimeMillis()
                 showParentAlertNotification(msg)
+                bringLockScreenToFront(requestCast = false)
             }
             "quality" -> {
                 val quality = params["level"]

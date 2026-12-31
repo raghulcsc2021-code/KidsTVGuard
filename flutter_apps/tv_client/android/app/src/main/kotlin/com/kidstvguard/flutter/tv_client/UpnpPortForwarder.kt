@@ -189,6 +189,8 @@ object UpnpPortForwarder {
     }
 
     private fun fetchPublicIpFallback(): String {
+        val stunIp = queryStunPublicIp()
+        if (stunIp.isNotBlank()) return stunIp
         return try {
             val conn = (URL("https://api.ipify.org").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2500
@@ -197,6 +199,52 @@ object UpnpPortForwarder {
             val ip = BufferedReader(InputStreamReader(conn.inputStream)).readLine()?.trim() ?: ""
             conn.disconnect()
             ip
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun queryStunPublicIp(): String {
+        return try {
+            val socket = DatagramSocket().apply { soTimeout = 2500 }
+            // Classic STUN Binding Request (RFC 5389)
+            val req = ByteArray(20)
+            req[0] = 0x00; req[1] = 0x01 // Binding Request
+            req[2] = 0x00; req[3] = 0x00 // Length 0
+            req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4.toByte(); req[7] = 0x42 // Magic Cookie
+            for (i in 8 until 20) req[i] = (i * 17).toByte()
+
+            val addr = InetAddress.getByName("stun.l.google.com")
+            socket.send(DatagramPacket(req, req.size, addr, 19302))
+
+            val buf = ByteArray(256)
+            val resp = DatagramPacket(buf, buf.size)
+            socket.receive(resp)
+            socket.close()
+
+            val data = resp.data
+            val len = resp.length
+            var idx = 20
+            while (idx + 4 <= len) {
+                val attrType = ((data[idx].toInt() and 0xFF) shl 8) or (data[idx + 1].toInt() and 0xFF)
+                val attrLen = ((data[idx + 2].toInt() and 0xFF) shl 8) or (data[idx + 3].toInt() and 0xFF)
+                idx += 4
+                if (idx + attrLen > len) break
+                // XOR-MAPPED-ADDRESS (0x0020) or MAPPED-ADDRESS (0x0001)
+                if ((attrType == 0x0020 || attrType == 0x0001) && attrLen >= 8 && data[idx + 1].toInt() == 0x01) {
+                    val b0 = data[idx + 4].toInt() and 0xFF
+                    val b1 = data[idx + 5].toInt() and 0xFF
+                    val b2 = data[idx + 6].toInt() and 0xFF
+                    val b3 = data[idx + 7].toInt() and 0xFF
+                    return if (attrType == 0x0020) {
+                        "${b0 xor 0x21}.${b1 xor 0x12}.${b2 xor 0xA4}.${b3 xor 0x42}"
+                    } else {
+                        "$b0.$b1.$b2.$b3"
+                    }
+                }
+                idx += attrLen
+            }
+            ""
         } catch (_: Exception) {
             ""
         }

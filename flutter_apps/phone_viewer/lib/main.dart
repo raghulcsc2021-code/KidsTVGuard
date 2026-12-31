@@ -822,86 +822,141 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     ]);
 
     if (!mounted) return;
+    bool showControls = false;
+    Timer? hideControlsTimer;
+
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (ctx) => Scaffold(
-          backgroundColor: Colors.black,
-          body: SafeArea(
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: LayoutBuilder(
-                    builder: (context, constraints) => GestureDetector(
-                      onTapDown: (d) => _sendTapOnVideo(d, constraints),
-                      child: ValueListenableBuilder<Uint8List?>(
-                        valueListenable: _frameNotifier,
-                        builder: (_, bytes, _) {
-                          if (bytes == null) {
-                            return const Center(
-                              child: Text(
-                                'Waiting for live TV frames...',
-                                style: TextStyle(color: Color(0xFF94A3B8)),
-                              ),
-                            );
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setFsState) {
+            void revealControls() {
+              hideControlsTimer?.cancel();
+              setFsState(() => showControls = true);
+              hideControlsTimer = Timer(const Duration(seconds: 5), () {
+                if (ctx.mounted) {
+                  setFsState(() => showControls = false);
+                }
+              });
+            }
+
+            return Scaffold(
+              backgroundColor: Colors.black,
+              body: GestureDetector(
+                onVerticalDragEnd: (details) {
+                  final v = details.primaryVelocity ?? 0;
+                  if (v < -150) {
+                    revealControls();
+                  } else if (v > 150) {
+                    hideControlsTimer?.cancel();
+                    setFsState(() => showControls = false);
+                  }
+                },
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: LayoutBuilder(
+                        builder: (context, constraints) => GestureDetector(
+                          onTapDown: (d) => _sendTapOnVideo(d, constraints),
+                          child: ValueListenableBuilder<Uint8List?>(
+                            valueListenable: _frameNotifier,
+                            builder: (_, bytes, _) {
+                              if (bytes == null) {
+                                return const Center(
+                                  child: Text(
+                                    'Waiting for live TV frames...',
+                                    style: TextStyle(color: Color(0xFF94A3B8)),
+                                  ),
+                                );
+                              }
+                              return Image.memory(
+                                bytes,
+                                gaplessPlayback: true,
+                                fit: BoxFit.contain,
+                                width: double.infinity,
+                                height: double.infinity,
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                    // Bottom swipe-up hit target
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      height: 44,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onVerticalDragEnd: (details) {
+                          if ((details.primaryVelocity ?? 0) < -80) {
+                            revealControls();
                           }
-                          return InteractiveViewer(
-                            child: Image.memory(
-                              bytes,
-                              gaplessPlayback: true,
-                              fit: BoxFit.contain,
-                              width: double.infinity,
-                              height: double.infinity,
-                            ),
-                          );
                         },
                       ),
                     ),
-                  ),
-                ),
-                Positioned(
-                  top: 10,
-                  left: 12,
-                  right: 12,
-                  child: Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: const Color(0xAA0F172A),
-                          borderRadius: BorderRadius.circular(20),
+                    if (showControls)
+                      Positioned(
+                        bottom: 18,
+                        left: 16,
+                        right: 16,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xCC0F172A),
+                            borderRadius: BorderRadius.circular(28),
+                            border: Border.all(color: const Color(0xFF334155)),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '$_deviceName • Tap screen to control TV',
+                                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              IconButton(
+                                onPressed: () {
+                                  _toggleAudio();
+                                  revealControls();
+                                },
+                                icon: Icon(_audioEnabled ? Icons.volume_up : Icons.volume_off),
+                              ),
+                              IconButton(
+                                onPressed: () {
+                                  _sendCommand('action=key&code=back', 'Back', silent: true);
+                                  revealControls();
+                                },
+                                icon: const Icon(Icons.arrow_back),
+                              ),
+                              IconButton(
+                                onPressed: () {
+                                  _sendCommand('action=key&code=home', 'Home', silent: true);
+                                  revealControls();
+                                },
+                                icon: const Icon(Icons.home),
+                              ),
+                              IconButton(
+                                onPressed: () {
+                                  hideControlsTimer?.cancel();
+                                  Navigator.pop(ctx);
+                                },
+                                icon: const Icon(Icons.fullscreen_exit),
+                              ),
+                            ],
+                          ),
                         ),
-                        child: Text(
-                          '$_deviceName • Tap screen to control TV',
-                          style: const TextStyle(fontSize: 12, color: Colors.white),
-                        ),
                       ),
-                      const Spacer(),
-                      IconButton(
-                        style: IconButton.styleFrom(backgroundColor: const Color(0xAA0F172A)),
-                        onPressed: _toggleAudio,
-                        icon: Icon(_audioEnabled ? Icons.volume_up : Icons.volume_off),
-                      ),
-                      const SizedBox(width: 6),
-                      IconButton(
-                        style: IconButton.styleFrom(backgroundColor: const Color(0xAA0F172A)),
-                        onPressed: () => _sendCommand('action=key&code=back', 'Back'),
-                        icon: const Icon(Icons.arrow_back),
-                      ),
-                      const SizedBox(width: 6),
-                      IconButton(
-                        style: IconButton.styleFrom(backgroundColor: const Color(0xAA0F172A)),
-                        onPressed: () => Navigator.pop(ctx),
-                        icon: const Icon(Icons.fullscreen_exit),
-                      ),
-                    ],
-                  ),
+                  ],
                 ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         ),
       ),
     );
+    hideControlsTimer?.cancel();
 
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
