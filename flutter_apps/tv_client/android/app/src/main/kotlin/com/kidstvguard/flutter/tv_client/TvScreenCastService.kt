@@ -27,8 +27,10 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.util.Base64
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
@@ -42,6 +44,7 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.security.MessageDigest
 import java.util.Calendar
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -111,6 +114,8 @@ class TvScreenCastService : Service() {
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
 
     @Volatile private var timerEndMs: Long = 0L
     @Volatile private var timerTotalSec: Int = 0
@@ -440,16 +445,19 @@ class TvScreenCastService : Service() {
             }
             val dpi = resources.displayMetrics.densityDpi
 
-            imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+            captureThread = HandlerThread("TvCastCapture").apply { start() }
+            captureHandler = Handler(captureThread!!.looper)
+
+            imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             virtualDisplay = projection.createVirtualDisplay(
                 "KidsTVGuardDisplay",
                 width,
                 height,
                 dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR or DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC,
                 imageReader?.surface,
                 null,
-                mainHandler
+                captureHandler
             )
 
             casting.set(true)
@@ -530,7 +538,7 @@ class TvScreenCastService : Service() {
                 } finally {
                     image.close()
                 }
-            }, mainHandler)
+            }, captureHandler)
         } catch (e: Exception) {
             casting.set(false)
             castError = e.message ?: "MediaProjection failed"
@@ -631,6 +639,12 @@ class TvScreenCastService : Service() {
         } catch (_: Exception) {
         }
         mediaProjection = null
+        try {
+            captureThread?.quitSafely()
+        } catch (_: Exception) {
+        }
+        captureThread = null
+        captureHandler = null
     }
 
     private fun analyzeBitmap(bitmap: Bitmap) {
@@ -796,6 +810,7 @@ class TvScreenCastService : Service() {
                             put("deviceName", Build.MODEL ?: "Android TV")
                             put("casting", casting.get())
                             put("locked", isLocked)
+                            put("roomCode", roomCode)
                         }.toString().toByteArray(Charsets.UTF_8)
                         val reply = DatagramPacket(
                             replyJson,
@@ -814,12 +829,17 @@ class TvScreenCastService : Service() {
     private fun handleClient(socket: Socket) {
         socket.use { s ->
             s.tcpNoDelay = true
-            s.soTimeout = 10000
+            s.soTimeout = 15000
             val reader = BufferedReader(InputStreamReader(s.getInputStream()))
             val requestLine = reader.readLine() ?: return
+            val headers = mutableMapOf<String, String>()
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                }
             }
 
             val parts = requestLine.split(" ")
@@ -828,6 +848,7 @@ class TvScreenCastService : Service() {
             val out = s.getOutputStream()
 
             when (path) {
+                "/ws_video" -> serveWebSocketVideo(headers, out)
                 "/stream" -> serveMjpeg(out)
                 "/audio" -> servePcmAudio(out)
                 "/frame", "/snapshot.jpg" -> serveSnapshot(out)
@@ -836,6 +857,74 @@ class TvScreenCastService : Service() {
                 else -> serveOk(out, "KidsTVGuard Flutter TV Client Running")
             }
         }
+    }
+
+    private fun serveWebSocketVideo(headers: Map<String, String>, out: OutputStream) {
+        val wsKey = headers["sec-websocket-key"] ?: return
+        val acceptBytes = MessageDigest.getInstance("SHA-1")
+            .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.UTF_8))
+        val accept = Base64.encodeToString(acceptBytes, Base64.NO_WRAP)
+
+        val handshake = (
+            "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Connection: Upgrade\r\n" +
+                "Sec-WebSocket-Accept: $accept\r\n\r\n"
+            ).toByteArray(Charsets.UTF_8)
+        out.write(handshake)
+        out.flush()
+
+        var lastSentSeq = -1L
+        var lastSentTimeMs = 0L
+        while (running.get()) {
+            try {
+                if (casting.get()) {
+                    synchronized(frameLock) {
+                        if (frameSeq.get() == lastSentSeq) {
+                            frameLock.wait(250L)
+                        }
+                    }
+                    val now = System.currentTimeMillis()
+                    val currentSeq = frameSeq.get()
+                    val jpeg = latestJpeg.get()
+                    if (jpeg != null && (currentSeq != lastSentSeq || now - lastSentTimeMs >= 900L)) {
+                        lastSentSeq = currentSeq
+                        lastSentTimeMs = now
+                        writeWsBinaryFrame(out, jpeg)
+                    } else if (jpeg == null) {
+                        lastSentTimeMs = now
+                        writeWsBinaryFrame(out, buildPlaceholderJpeg())
+                        Thread.sleep(400L)
+                    }
+                } else {
+                    writeWsBinaryFrame(out, buildPlaceholderJpeg())
+                    Thread.sleep(500L)
+                }
+            } catch (_: Exception) {
+                break
+            }
+        }
+    }
+
+    private fun writeWsBinaryFrame(out: OutputStream, payload: ByteArray) {
+        val len = payload.size
+        if (len < 126) {
+            out.write(0x82)
+            out.write(len)
+        } else if (len < 65536) {
+            out.write(0x82)
+            out.write(126)
+            out.write((len ushr 8) and 0xFF)
+            out.write(len and 0xFF)
+        } else {
+            out.write(0x82)
+            out.write(127)
+            for (i in 7 downTo 0) {
+                out.write(((len.toLong() ushr (i * 8)) and 0xFFL).toInt())
+            }
+        }
+        out.write(payload)
+        out.flush()
     }
 
     private fun servePcmAudio(out: OutputStream) {

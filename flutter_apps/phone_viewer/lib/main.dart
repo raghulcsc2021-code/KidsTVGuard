@@ -130,6 +130,8 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   Timer? _fpsTimer;
   HttpClient? _streamClient;
   StreamSubscription<List<int>>? _streamSub;
+  WebSocket? _videoWs;
+  StreamSubscription<dynamic>? _videoWsSub;
   PhoneMqttRelay? _mqttRelay;
 
   // Zero-delay control channel (UDP + persistent TCP on port 8081)
@@ -137,7 +139,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   Socket? _fastTcpSocket;
   String _fastControlHost = '';
   int _controlPort = 8081;
-  int _audioSampleRate = 24000;
+  int _audioSampleRate = 16000;
 
   bool _streamActive = false;
   bool _useRelayMode = false;
@@ -611,6 +613,12 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   void _stopMjpegStream() {
     _streamActive = false;
+    _videoWsSub?.cancel();
+    _videoWsSub = null;
+    try {
+      _videoWs?.close();
+    } catch (_) {}
+    _videoWs = null;
     _streamSub?.cancel();
     _streamSub = null;
     _streamClient?.close(force: true);
@@ -620,6 +628,41 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   Future<void> _startMjpegStream() async {
     if (!_connected || _streamPaused || _streamActive) return;
     _streamActive = true;
+
+    // 1. Primary: Zero-delay WebSocket binary frame stream (/ws_video)
+    try {
+      final baseUri = Uri.parse(_baseUrl);
+      final wsScheme = baseUri.scheme == 'https' ? 'wss' : 'ws';
+      final wsUri = baseUri.replace(scheme: wsScheme, path: '/ws_video');
+      final ws = await WebSocket.connect(wsUri.toString())
+          .timeout(const Duration(seconds: 5));
+      if (!_connected || _streamPaused) {
+        await ws.close();
+        _streamActive = false;
+        return;
+      }
+      _videoWs = ws;
+      _videoWsSub = ws.listen(
+        (dynamic data) {
+          if (!_connected || _streamPaused) return;
+          if (data is List<int> && data.isNotEmpty) {
+            final bytes = data is Uint8List ? data : Uint8List.fromList(data);
+            _lastFrameAt = DateTime.now();
+            _framesInWindow++;
+            _frameNotifier.value = bytes;
+          }
+        },
+        onError: (_) => _stopMjpegStream(),
+        onDone: () => _stopMjpegStream(),
+        cancelOnError: true,
+      );
+      return;
+    } catch (_) {
+      // Fall back to HTTP MJPEG /stream
+      _videoWs = null;
+    }
+
+    // 2. Fallback: HTTP MJPEG (/stream)
     final url = '$_baseUrl/stream';
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
