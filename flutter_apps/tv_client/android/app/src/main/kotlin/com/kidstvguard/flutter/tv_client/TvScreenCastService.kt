@@ -61,6 +61,7 @@ class TvScreenCastService : Service() {
         const val ACTION_STOP = "com.kidstvguard.flutter.tv_client.ACTION_STOP"
         const val ACTION_LOCAL_COMMAND = "com.kidstvguard.flutter.tv_client.ACTION_LOCAL_COMMAND"
         const val ACTION_REFRESH_PORT_FORWARD = "com.kidstvguard.flutter.tv_client.ACTION_REFRESH_PORT_FORWARD"
+        const val ACTION_REFRESH_AUDIO = "com.kidstvguard.flutter.tv_client.ACTION_REFRESH_AUDIO"
 
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
@@ -135,6 +136,8 @@ class TvScreenCastService : Service() {
     @Volatile private var relayConnected: Boolean = false
     @Volatile private var relayStatus: String = "Starting Cloud Relay..."
     @Volatile private var castError: String = ""
+    @Volatile private var audioError: String = ""
+    @Volatile private var persistentCast: Boolean = true
     private var mqttRelay: MqttRelayClient? = null
     private var lastRelayFrameMs: Long = 0L
     private var lastRelayStatusMs: Long = 0L
@@ -151,6 +154,8 @@ class TvScreenCastService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+        persistentCast = prefs.getBoolean("persistent_cast", true)
         when (intent?.action) {
             ACTION_START, null -> {
                 val code = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -192,6 +197,14 @@ class TvScreenCastService : Service() {
 
             ACTION_REFRESH_PORT_FORWARD -> {
                 refreshPortForwardAsync()
+            }
+
+            ACTION_REFRESH_AUDIO -> {
+                val proj = mediaProjection
+                if (proj != null && !audioActive.get()) {
+                    startAudioCapture(proj)
+                    publishStatus()
+                }
             }
 
             ACTION_LOCAL_COMMAND -> {
@@ -546,18 +559,12 @@ class TvScreenCastService : Service() {
     }
 
     private fun startAudioCapture(projection: MediaProjection) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             audioActive.set(false)
+            audioError = "Needs Audio permission on TV"
             return
         }
         try {
-            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
-                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .build()
-
             val audioFormat = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(AUDIO_SAMPLE_RATE)
@@ -570,24 +577,54 @@ class TvScreenCastService : Service() {
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(2048)
 
-            val recorder = AudioRecord.Builder()
-                .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(minBuf * 2)
-                .setAudioPlaybackCaptureConfig(config)
-                .build()
+            var recorder: AudioRecord? = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .build()
+                    val playbackRec = AudioRecord.Builder()
+                        .setAudioFormat(audioFormat)
+                        .setBufferSizeInBytes(minBuf * 4)
+                        .setAudioPlaybackCaptureConfig(config)
+                        .build()
+                    if (playbackRec.state == AudioRecord.STATE_INITIALIZED) {
+                        recorder = playbackRec
+                    } else {
+                        playbackRec.release()
+                    }
+                } catch (_: Exception) {
+                }
+            }
 
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder.release()
+            if (recorder == null) {
+                val micRec = AudioRecord.Builder()
+                    .setAudioSource(android.media.MediaRecorder.AudioSource.DEFAULT)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(minBuf * 4)
+                    .build()
+                if (micRec.state == AudioRecord.STATE_INITIALIZED) {
+                    recorder = micRec
+                } else {
+                    micRec.release()
+                }
+            }
+
+            if (recorder == null) {
                 audioActive.set(false)
+                audioError = "Audio capture unavailable on this device"
                 return
             }
 
             audioRecord = recorder
             recorder.startRecording()
             audioActive.set(true)
+            audioError = ""
 
             executor.execute {
-                val buf = ByteArray(1024)
+                val buf = ByteArray(1280)
                 while (running.get() && audioActive.get()) {
                     try {
                         val read = recorder.read(buf, 0, buf.size)
@@ -604,8 +641,9 @@ class TvScreenCastService : Service() {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             audioActive.set(false)
+            audioError = e.message ?: "Audio capture error"
         }
     }
 
@@ -934,6 +972,8 @@ class TvScreenCastService : Service() {
         out.flush()
 
         var lastSeq = -1L
+        var lastWriteMs = System.currentTimeMillis()
+        val silenceKeepAlive = ByteArray(320)
         while (running.get()) {
             try {
                 if (audioActive.get()) {
@@ -948,9 +988,17 @@ class TvScreenCastService : Service() {
                         lastSeq = seq
                         out.write(chunk)
                         out.flush()
+                        lastWriteMs = System.currentTimeMillis()
+                    } else if (System.currentTimeMillis() - lastWriteMs >= 1000L) {
+                        out.write(silenceKeepAlive)
+                        out.flush()
+                        lastWriteMs = System.currentTimeMillis()
                     }
                 } else {
-                    Thread.sleep(300L)
+                    out.write(silenceKeepAlive)
+                    out.flush()
+                    lastWriteMs = System.currentTimeMillis()
+                    Thread.sleep(400L)
                 }
             } catch (_: Exception) {
                 break
@@ -1121,6 +1169,10 @@ class TvScreenCastService : Service() {
             }
             "request_cast", "sync_cast" -> {
                 if (!casting.get()) {
+                    if (persistentCast && remote != null) {
+                        TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
+                            System.currentTimeMillis() + 8000L
+                    }
                     showCastPromptNotification()
                     bringLockScreenToFront(requestCast = true)
                 } else {
@@ -1128,6 +1180,23 @@ class TvScreenCastService : Service() {
                         frameLock.notifyAll()
                     }
                 }
+            }
+            "night_filter" -> {
+                val enabled = params["enabled"] == "1" || params["enabled"] == "true"
+                if (remote != null) {
+                    remote.setNightFilter(enabled)
+                    handled = true
+                } else {
+                    handled = false
+                }
+            }
+            "set_persistent_cast" -> {
+                val enabled = params["enabled"] != "0" && params["enabled"] != "false"
+                persistentCast = enabled
+                getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("persistent_cast", enabled)
+                    .apply()
             }
             "timer" -> {
                 val clamped = minutes.coerceIn(1, 360)

@@ -151,11 +151,26 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
 
+                    "requestAudioPermission" -> {
+                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            val audioIntent = Intent(this, TvScreenCastService::class.java).apply {
+                                action = TvScreenCastService.ACTION_REFRESH_AUDIO
+                            }
+                            startService(audioIntent)
+                            result.success(true)
+                        } else {
+                            pendingProjectionAfterPerm = false
+                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERMISSIONS)
+                            result.success(false)
+                        }
+                    }
+
                     "getStatus" -> {
                         result.success(
                             mapOf(
                                 "running" to TvScreenCastService.isServiceRunning,
-                                "json" to TvScreenCastService.latestStatusJson
+                                "json" to TvScreenCastService.latestStatusJson,
+                                "hasAudioPermission" to (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
                             )
                         )
                     }
@@ -241,11 +256,26 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun launchProjectionAfterPermissions() {
+        val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+        val askedAudioOnce = prefs.getBoolean("asked_audio_once", false)
+        if (!askedAudioOnce &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            prefs.edit().putBoolean("asked_audio_once", true).apply()
+            pendingProjectionAfterPerm = true
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERMISSIONS)
+            return
+        }
         launchMediaProjectionIntentNow()
     }
 
     private fun launchMediaProjectionIntentNow() {
         try {
+            val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+            if (prefs.getBoolean("persistent_cast", true) && TvRemoteAccessibilityService.instance != null) {
+                TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
+                    System.currentTimeMillis() + 8000L
+            }
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             @Suppress("DEPRECATION")
             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
@@ -263,9 +293,19 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_PERMISSIONS && pendingProjectionAfterPerm) {
-            pendingProjectionAfterPerm = false
-            launchMediaProjectionIntentNow()
+        if (requestCode == REQ_PERMISSIONS) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                TvScreenCastService.isServiceRunning
+            ) {
+                val audioIntent = Intent(this, TvScreenCastService::class.java).apply {
+                    action = TvScreenCastService.ACTION_REFRESH_AUDIO
+                }
+                startService(audioIntent)
+            }
+            if (pendingProjectionAfterPerm) {
+                pendingProjectionAfterPerm = false
+                launchMediaProjectionIntentNow()
+            }
         }
     }
 

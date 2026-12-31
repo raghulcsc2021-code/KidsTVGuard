@@ -35,6 +35,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private val audioPlaying = AtomicBoolean(false)
+    @Volatile
+    private var audioGain: Float = 1.2f
     private var audioThread: Thread? = null
     private var audioTrack: AudioTrack? = null
     private var audioConn: HttpURLConnection? = null
@@ -52,10 +54,24 @@ class MainActivity : FlutterActivity() {
                     "startAudio" -> {
                         val url = call.argument<String>("url") ?: ""
                         val sampleRate = call.argument<Int>("sampleRate") ?: DEFAULT_SAMPLE_RATE
+                        val gain = call.argument<Double>("gain")?.toFloat()
+                        if (gain != null) {
+                            audioGain = gain.coerceIn(0.5f, 3.0f)
+                        }
                         if (url.isNotEmpty()) {
                             startAudioStream(url, sampleRate)
                         }
                         result.success(true)
+                    }
+
+                    "setAudioGain" -> {
+                        val gain = call.argument<Double>("gain")?.toFloat() ?: 1.2f
+                        audioGain = gain.coerceIn(0.5f, 3.0f)
+                        result.success(true)
+                    }
+
+                    "isAudioPlaying" -> {
+                        result.success(audioPlaying.get())
                     }
 
                     "stopAudio" -> {
@@ -104,59 +120,81 @@ class MainActivity : FlutterActivity() {
 
         audioThread = Thread {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
-            var input: InputStream? = null
-            try {
-                val minBuf = AudioTrack.getMinBufferSize(
-                    sampleRate,
-                    AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(1024)
-
-                val trackBuilder = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(minBuf)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                }
-
-                val track = trackBuilder.build()
-                audioTrack = track
-                track.play()
-
-                val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 4000
-                    readTimeout = 8000
-                }
-                audioConn = conn
-                input = conn.inputStream
-
-                val buf = ByteArray(960)
-                while (audioPlaying.get()) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    track.write(buf, 0, read)
-                }
-            } catch (_: Exception) {
-            } finally {
+            while (audioPlaying.get()) {
+                var input: InputStream? = null
                 try {
-                    input?.close()
+                    val minBuf = AudioTrack.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    ).coerceAtLeast(2048)
+
+                    val trackBuilder = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(minBuf * 4)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    }
+
+                    val track = trackBuilder.build()
+                    audioTrack = track
+                    track.play()
+
+                    val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 5000
+                        readTimeout = 20000
+                    }
+                    audioConn = conn
+                    input = conn.inputStream
+
+                    val buf = ByteArray(1280)
+                    while (audioPlaying.get()) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        val g = audioGain
+                        if (g != 1.0f && read >= 2) {
+                            var i = 0
+                            while (i + 1 < read) {
+                                val lo = buf[i].toInt() and 0xFF
+                                val hi = buf[i + 1].toInt()
+                                val sample = ((hi shl 8) or lo).toShort().toInt()
+                                val boosted = (sample * g).toInt().coerceIn(-32768, 32767)
+                                buf[i] = (boosted and 0xFF).toByte()
+                                buf[i + 1] = ((boosted shr 8) and 0xFF).toByte()
+                                i += 2
+                            }
+                        }
+                        track.write(buf, 0, read)
+                    }
                 } catch (_: Exception) {
+                } finally {
+                    try {
+                        input?.close()
+                    } catch (_: Exception) {
+                    }
+                    stopAudioResourcesOnly()
                 }
-                stopAudioResourcesOnly()
+                if (audioPlaying.get()) {
+                    try {
+                        Thread.sleep(1200L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
             }
         }.apply {
             isDaemon = true

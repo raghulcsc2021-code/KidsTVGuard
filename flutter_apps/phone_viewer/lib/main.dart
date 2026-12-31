@@ -18,16 +18,134 @@ class KidsTvGuardPhoneApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'KidsTVGuard',
+      title: 'KidsTVGuard Pro',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0F172A),
+        scaffoldBackgroundColor: const Color(0xFF050816),
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFF38BDF8),
           secondary: Color(0xFF22C55E),
         ),
       ),
       home: const PhoneViewerHomePage(),
+    );
+  }
+}
+
+class GlowBubbleButton extends StatefulWidget {
+  const GlowBubbleButton({
+    super.key,
+    required this.onPressed,
+    required this.label,
+    this.icon,
+    this.glowColor = const Color(0xFF38BDF8),
+    this.backgroundColor = const Color(0xFF0284C7),
+    this.padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+    this.compact = false,
+  });
+
+  final VoidCallback? onPressed;
+  final String label;
+  final IconData? icon;
+  final Color glowColor;
+  final Color backgroundColor;
+  final EdgeInsetsGeometry padding;
+  final bool compact;
+
+  @override
+  State<GlowBubbleButton> createState() => _GlowBubbleButtonState();
+}
+
+class _GlowBubbleButtonState extends State<GlowBubbleButton> {
+  bool _focused = false;
+  bool _pressed = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.onPressed != null;
+    final activeGlow = enabled && (_focused || _pressed || _hovered);
+    final scale = _pressed ? 0.93 : (_focused ? 1.04 : 1.0);
+    final baseColor = enabled ? widget.backgroundColor : const Color(0xFF334155);
+
+    return AnimatedScale(
+      scale: scale,
+      duration: const Duration(milliseconds: 140),
+      curve: Curves.easeOutBack,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              baseColor.withValues(alpha: enabled ? 0.95 : 0.45),
+              Color.lerp(baseColor, Colors.black, 0.28)!.withValues(alpha: enabled ? 0.95 : 0.45),
+            ],
+          ),
+          border: Border.all(
+            color: activeGlow
+                ? widget.glowColor
+                : Colors.white.withValues(alpha: enabled ? 0.16 : 0.05),
+            width: _focused ? 2.0 : 1.1,
+          ),
+          boxShadow: [
+            if (activeGlow)
+              BoxShadow(
+                color: widget.glowColor.withValues(alpha: _pressed ? 0.72 : 0.48),
+                blurRadius: _pressed ? 22 : 16,
+                spreadRadius: _pressed ? 2.2 : 1.0,
+              ),
+          ],
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(14),
+          child: InkWell(
+            onTap: enabled
+                ? () {
+                    HapticFeedback.lightImpact();
+                    widget.onPressed!();
+                  }
+                : null,
+            onFocusChange: (f) => setState(() => _focused = f),
+            onHover: (h) => setState(() => _hovered = h),
+            onHighlightChanged: (p) => setState(() => _pressed = p),
+            borderRadius: BorderRadius.circular(14),
+            splashColor: widget.glowColor.withValues(alpha: 0.45),
+            highlightColor: Colors.white.withValues(alpha: 0.18),
+            child: Padding(
+              padding: widget.padding,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (widget.icon != null) ...[
+                    Icon(
+                      widget.icon,
+                      size: widget.compact ? 16 : 18,
+                      color: enabled ? Colors.white : const Color(0xFF94A3B8),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Flexible(
+                    child: Text(
+                      widget.label,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: widget.compact ? 12 : 13,
+                        fontWeight: FontWeight.w600,
+                        color: enabled ? Colors.white : const Color(0xFF94A3B8),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -46,6 +164,34 @@ class DiscoveredTv {
   final String roomCode;
 
   String get url => 'http://$ip:$port';
+}
+
+class SavedTvConnection {
+  SavedTvConnection({
+    required this.name,
+    required this.url,
+    required this.roomCode,
+    required this.useRelay,
+  });
+
+  final String name;
+  final String url;
+  final String roomCode;
+  final bool useRelay;
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'url': url,
+        'roomCode': roomCode,
+        'useRelay': useRelay,
+      };
+
+  static SavedTvConnection fromJson(Map<String, dynamic> json) => SavedTvConnection(
+        name: (json['name'] as String?) ?? 'Android TV',
+        url: (json['url'] as String?) ?? '',
+        roomCode: (json['roomCode'] as String?) ?? '',
+        useRelay: (json['useRelay'] as bool?) ?? false,
+      );
 }
 
 class PhoneViewerHomePage extends StatefulWidget {
@@ -84,10 +230,18 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   bool _audioEnabled = true;
   bool _audioStarted = false;
   bool _tvAudioActive = false;
+  String _tvAudioError = '';
+  double _audioGain = 1.3;
   bool _castingOnTv = false;
   bool _remoteControlReady = false;
   bool _locked = false;
   bool _mouseMode = false;
+  bool _nightFilter = false;
+  bool _persistentCast = true;
+  bool _autoConnectOnLaunch = false;
+  bool _rememberGeminiKey = true;
+  bool _geminiAutoAction = false;
+  String _qualityLevel = 'medium';
 
   int _safetyScore = 100;
   int _timerRemainingSec = 0;
@@ -98,11 +252,12 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   String _deviceName = 'Android TV';
   String _eyeStrainRisk = 'LOW';
-  String _geminiModel = 'gemini-2.5-flash';
+  String _geminiModel = 'gemini-3.6-flash';
   bool _geminiBusy = false;
-  String _geminiReply = 'Save Gemini API key, then tap Analyze.';
+  String _geminiReply = 'Enter Gemini API key, tap Save or Remember, then Analyze.';
 
   final List<DiscoveredTv> _discoveredTvs = <DiscoveredTv>[];
+  final List<SavedTvConnection> _savedTvs = <SavedTvConnection>[];
   DateTime? _lastFrameAt;
   DateTime _lastMouseSend = DateTime.fromMillisecondsSinceEpoch(0);
   double _pendingMouseDx = 0;
@@ -129,13 +284,43 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   Future<void> _loadSavedPrefs() async {
     try {
+      final rememberStr = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'remember_gemini_key'});
       final savedKey = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'gemini_api_key'});
+      final savedModel = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'gemini_model'});
       final savedUrl = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'last_tv_url'});
       final savedRoom = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'last_room_code'});
+      final savedRelay = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'last_use_relay'});
+      final savedAuto = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'auto_connect'});
+      final savedPersist = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'persistent_cast'});
+      final savedTvsRaw = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'saved_tvs_json'});
       if (!mounted) return;
-      if (savedKey != null && savedKey.isNotEmpty) _geminiKeyController.text = savedKey;
-      if (savedUrl != null && savedUrl.isNotEmpty) _urlController.text = savedUrl;
-      if (savedRoom != null && savedRoom.isNotEmpty) _roomCodeController.text = savedRoom;
+      setState(() {
+        _rememberGeminiKey = rememberStr != 'false';
+        if (_rememberGeminiKey && savedKey != null && savedKey.isNotEmpty) {
+          _geminiKeyController.text = savedKey;
+        }
+        if (savedModel != null &&
+            const ['gemini-3.6-flash', 'gemini-3.6-pro', 'gemini-2.5-flash', 'gemini-2.5-pro']
+                .contains(savedModel)) {
+          _geminiModel = savedModel;
+        }
+        if (savedUrl != null && savedUrl.isNotEmpty) _urlController.text = savedUrl;
+        if (savedRoom != null && savedRoom.isNotEmpty) _roomCodeController.text = savedRoom;
+        _useRelayMode = savedRelay == 'true';
+        _autoConnectOnLaunch = savedAuto == 'true';
+        _persistentCast = savedPersist != 'false';
+        if (savedTvsRaw != null && savedTvsRaw.isNotEmpty) {
+          try {
+            final list = jsonDecode(savedTvsRaw) as List<dynamic>;
+            _savedTvs
+              ..clear()
+              ..addAll(list.map((e) => SavedTvConnection.fromJson(e as Map<String, dynamic>)));
+          } catch (_) {}
+        }
+      });
+      if (_autoConnectOnLaunch) {
+        _connect();
+      }
     } catch (_) {}
   }
 
@@ -150,6 +335,45 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    );
+  }
+
+  Future<void> _saveCurrentConnection() async {
+    final url = _baseUrl;
+    final room = _roomCodeController.text.trim();
+    if (!_useRelayMode && url.isEmpty) {
+      _showSnack('Enter TV URL first');
+      return;
+    }
+    if (_useRelayMode && room.length < 4) {
+      _showSnack('Enter Room Code first');
+      return;
+    }
+    final entry = SavedTvConnection(
+      name: _deviceName.isNotEmpty ? _deviceName : 'Android TV',
+      url: url,
+      roomCode: room,
+      useRelay: _useRelayMode,
+    );
+    setState(() {
+      _savedTvs.removeWhere((t) =>
+          (t.useRelay && t.roomCode == entry.roomCode && entry.roomCode.isNotEmpty) ||
+          (!t.useRelay && t.url == entry.url && entry.url.isNotEmpty));
+      _savedTvs.insert(0, entry);
+      if (_savedTvs.length > 6) _savedTvs.removeLast();
+    });
+    await _savePref(
+      'saved_tvs_json',
+      jsonEncode(_savedTvs.map((e) => e.toJson()).toList()),
+    );
+    _showSnack('Saved "${entry.name}" connection');
+  }
+
+  Future<void> _deleteSavedConnection(int index) async {
+    setState(() => _savedTvs.removeAt(index));
+    await _savePref(
+      'saved_tvs_json',
+      jsonEncode(_savedTvs.map((e) => e.toJson()).toList()),
     );
   }
 
@@ -233,6 +457,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   void _connect() {
     _disconnect(silent: true);
+    _savePref('last_use_relay', _useRelayMode.toString());
 
     if (_useRelayMode) {
       final code = _roomCodeController.text.trim();
@@ -293,7 +518,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
         setState(() => _timerRemainingSec--);
       }
     });
-    _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+    _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
       if (!mounted) return;
       setState(() {
         _fps = _framesInWindow;
@@ -306,6 +531,15 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
           _startVideoStream();
         } else if (stale) {
           _fetchSingleFrame();
+        }
+        if (_audioEnabled && _tvAudioActive) {
+          try {
+            final playing = await _nativeChannel.invokeMethod<bool>('isAudioPlaying') ?? false;
+            if (!playing) {
+              _audioStarted = false;
+              _startAudio();
+            }
+          } catch (_) {}
         }
       }
     });
@@ -339,6 +573,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       await _nativeChannel.invokeMethod('startAudio', {
         'url': '$_baseUrl/audio',
         'sampleRate': _audioSampleRate,
+        'gain': _audioGain,
       });
     } catch (_) {
       _audioStarted = false;
@@ -514,9 +749,13 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       _reachabilityOk = true;
       _castingOnTv = (data['casting'] as bool?) ?? false;
       _tvAudioActive = audioNow;
+      _tvAudioError = (data['audioError'] as String?) ?? '';
       _audioSampleRate = sr;
       _remoteControlReady = (data['remoteControlReady'] as bool?) ?? false;
       _locked = (data['locked'] as bool?) ?? false;
+      _nightFilter = (data['nightFilter'] as bool?) ?? _nightFilter;
+      _persistentCast = (data['persistentCast'] as bool?) ?? _persistentCast;
+      _qualityLevel = (data['quality'] as String?) ?? _qualityLevel;
       _safetyScore = (data['safetyScore'] as num?)?.toInt() ?? 100;
       _eyeStrainRisk = (data['eyeStrainRisk'] as String?) ?? 'LOW';
       _timerRemainingSec = (data['timerRemainingSec'] as num?)?.toInt() ?? 0;
@@ -570,6 +809,80 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     }
   }
 
+  Future<void> _confirmPowerOffTv() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF0F172A),
+        title: const Text('Turn Off Android TV Box?'),
+        content: const Text(
+          'This will send a real-time power-off / shutdown command to the TV box. '
+          'Make sure Touch/Mouse Accessibility is enabled on the TV.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
+            child: const Text('Turn Off Now'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await _sendCommand('action=key&code=power_off', 'Power Off sent to TV Box');
+    }
+  }
+
+  void _showZeroPromptGuide() {
+    const adbCmd = 'adb shell appops set com.kidstvguard.flutter.tv_client PROJECT_MEDIA allow';
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF0F172A),
+        title: const Text('Stop Repeated "Start Now" Prompts'),
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '1. Persistent Cast is ON: Once you tap "Start now" on the TV, KidsTVGuard keeps the cast session alive so reconnecting from your phone will NOT ask again.\n\n'
+              '2. Enable Touch/Mouse Accessibility on the TV so KidsTVGuard can auto-confirm the prompt when needed.\n\n'
+              '3. For zero prompts even after TV reboot, run this one-time ADB command:',
+              style: TextStyle(fontSize: 13, color: Color(0xFFCBD5E1)),
+            ),
+            SizedBox(height: 10),
+            SelectableText(
+              adbCmd,
+              style: TextStyle(
+                fontSize: 12,
+                fontFamily: 'monospace',
+                color: Color(0xFF38BDF8),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Clipboard.setData(const ClipboardData(text: adbCmd));
+              Navigator.pop(ctx);
+              _showSnack('ADB command copied');
+            },
+            child: const Text('Copy ADB Command'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _sendMessageText(String text) {
     final clean = text.trim();
     if (clean.isEmpty) return;
@@ -608,17 +921,25 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
       _showSnack('Enter Gemini API key first');
       return;
     }
-    await _savePref('gemini_api_key', apiKey);
+    if (_rememberGeminiKey) {
+      await _savePref('gemini_api_key', apiKey);
+      await _savePref('gemini_model', _geminiModel);
+    }
     setState(() {
       _geminiBusy = true;
-      _geminiReply = 'Analyzing with $_geminiModel...';
+      _geminiReply = 'Analyzing with $_geminiModel Android Agent...';
     });
 
     final frame = _frameNotifier.value;
+    final baseContext = 'You are KidsTVGuard Gemini 3.6 Android TV Agent. '
+        'TV state: Safety=$_safetyScore/100, Eye-Strain=$_eyeStrainRisk, '
+        'TimerRemaining=${_timerRemainingSec}s, Locked=$_locked.';
+    final actionHint = _geminiAutoAction
+        ? ' If unsafe for kids, include [ACTION:LOCK] or [ACTION:TIMER:15] or [ACTION:MESSAGE:Take a break] on a new line.'
+        : '';
     final promptText = (customPrompt != null && customPrompt.trim().isNotEmpty)
-        ? customPrompt.trim()
-        : 'You are KidsTVGuard AI. Summarize what is on the TV screen in 2 sentences '
-            '(Safety Score: $_safetyScore/100, Eye-Strain: $_eyeStrainRisk) and advise the parent.';
+        ? '$baseContext$actionHint\nParent request: ${customPrompt.trim()}'
+        : '$baseContext$actionHint\nSummarize what is on the TV screen in 2 sentences and advise the parent.';
 
     final parts = <Map<String, dynamic>>[
       {'text': promptText},
@@ -631,37 +952,73 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
         },
     ];
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    Future<(int, Map<String, dynamic>)> callModel(String model) async {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+      try {
+        final uri = Uri.parse(
+          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
+        );
+        final req = await client.postUrl(uri);
+        req.headers.contentType = ContentType.json;
+        req.write(jsonEncode({
+          'contents': [
+            {'parts': parts}
+          ],
+        }));
+        final res = await req.close();
+        final body = await res.transform(utf8.decoder).join();
+        return (res.statusCode, jsonDecode(body) as Map<String, dynamic>);
+      } finally {
+        client.close();
+      }
+    }
+
     try {
-      final uri = Uri.parse(
-        'https://generativelanguage.googleapis.com/v1beta/models/$_geminiModel:generateContent?key=$apiKey',
-      );
-      final req = await client.postUrl(uri);
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode({
-        'contents': [
-          {'parts': parts}
-        ],
-      }));
-      final res = await req.close();
-      final body = await res.transform(utf8.decoder).join();
-      final json = jsonDecode(body) as Map<String, dynamic>;
+      var usedModel = _geminiModel;
+      var (statusCode, json) = await callModel(usedModel);
+      if (statusCode == 404 && usedModel.startsWith('gemini-3.6')) {
+        usedModel = 'gemini-2.5-flash';
+        final fallback = await callModel(usedModel);
+        statusCode = fallback.$1;
+        json = fallback.$2;
+      }
       if (!mounted) return;
-      if (res.statusCode >= 200 && res.statusCode < 300) {
+      if (statusCode >= 200 && statusCode < 300) {
         final candidates = json['candidates'] as List<dynamic>?;
         final content = candidates?.firstOrNull?['content'] as Map<String, dynamic>?;
         final resParts = content?['parts'] as List<dynamic>?;
         final text = resParts?.map((p) => p['text'] ?? '').join('\n').trim() ?? 'No response.';
-        setState(() => _geminiReply = text);
+        if (_geminiAutoAction) {
+          if (text.contains('[ACTION:LOCK]')) {
+            _sendCommand('action=stop', 'Gemini Agent locked TV');
+          } else if (text.contains('[ACTION:TIMER:15]')) {
+            _sendCommand('action=timer&minutes=15', 'Gemini Agent set 15m timer');
+          }
+          final msgMatch = RegExp(r'\[ACTION:MESSAGE:([^\]]+)\]').firstMatch(text);
+          if (msgMatch != null) {
+            _sendMessageText(msgMatch.group(1) ?? '');
+          }
+        }
+        final note = usedModel != _geminiModel ? ' (fallback: $usedModel)' : '';
+        setState(() => _geminiReply = '$text$note');
       } else {
-        setState(() => _geminiReply = 'Gemini error: ${json['error']?['message'] ?? res.statusCode}');
+        setState(() => _geminiReply = 'Gemini error: ${json['error']?['message'] ?? statusCode}');
       }
     } catch (e) {
       if (mounted) setState(() => _geminiReply = 'Error: $e');
     } finally {
-      client.close();
       if (mounted) setState(() => _geminiBusy = false);
     }
+  }
+
+  Future<void> _voiceAskGemini() async {
+    try {
+      final spoken = await _nativeChannel.invokeMethod<String>('startVoiceCommand');
+      if (spoken != null && spoken.trim().isNotEmpty && mounted) {
+        _geminiPromptController.text = spoken.trim();
+        await _askGemini(customPrompt: spoken.trim());
+      }
+    } catch (_) {}
   }
 
   Future<void> _openFullscreenStream() async {
@@ -747,6 +1104,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                           decoration: BoxDecoration(
                             color: const Color(0xCC0F172A),
                             borderRadius: BorderRadius.circular(28),
+                            border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.4)),
                           ),
                           child: Row(
                             children: [
@@ -808,6 +1166,31 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     return '${mins.toString().padLeft(2, '0')}m ${secs.toString().padLeft(2, '0')}s';
   }
 
+  Widget _premiumCard({required Widget child, Color borderColor = const Color(0xFF1E293B)}) {
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F172A).withValues(alpha: 0.88),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: borderColor),
+        boxShadow: [
+          BoxShadow(
+            color: borderColor.withValues(alpha: 0.14),
+            blurRadius: 16,
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(16),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: child,
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _disconnect(silent: true, updateUi: false);
@@ -830,547 +1213,870 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
         : 0.0;
 
     return Scaffold(
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.tv_rounded, color: Color(0xFF38BDF8), size: 26),
-                  SizedBox(width: 8),
-                  Text(
-                    'KidsTVGuard',
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              SizedBox(
-                width: double.infinity,
-                child: SegmentedButton<bool>(
-                  segments: const [
-                    ButtonSegment(
-                      value: false,
-                      icon: Icon(Icons.wifi, size: 16),
-                      label: Text('Home Wi-Fi', style: TextStyle(fontSize: 12)),
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF050816), Color(0xFF0F172A), Color(0xFF0B132B)],
+          ),
+        ),
+        child: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(7),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF38BDF8).withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(11),
+                        border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.45)),
+                      ),
+                      child: const Icon(Icons.tv_rounded, color: Color(0xFF38BDF8), size: 22),
                     ),
-                    ButtonSegment(
-                      value: true,
-                      icon: Icon(Icons.cloud_done, size: 16),
-                      label: Text('Any Network (Room Code)', style: TextStyle(fontSize: 12)),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'KidsTVGuard Pro',
+                            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                          ),
+                          Text(
+                            'Premium Parent Monitor & AI Agent',
+                            style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: (_reachabilityOk ? const Color(0xFF22C55E) : const Color(0xFF334155))
+                            .withValues(alpha: 0.22),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: _reachabilityOk ? const Color(0xFF22C55E) : const Color(0xFF475569),
+                        ),
+                      ),
+                      child: Text(
+                        _reachabilityOk ? 'LIVE' : (_connected ? 'CONNECTING' : 'OFFLINE'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: _reachabilityOk ? const Color(0xFF4ADE80) : const Color(0xFF94A3B8),
+                        ),
+                      ),
                     ),
                   ],
-                  selected: {_useRelayMode},
-                  onSelectionChanged: (s) => setState(() => _useRelayMode = s.first),
                 ),
-              ),
-              const SizedBox(height: 10),
-              if (_useRelayMode)
-                TextField(
-                  controller: _roomCodeController,
-                  keyboardType: TextInputType.number,
-                  decoration: InputDecoration(
-                    filled: true,
-                    fillColor: const Color(0xFF1E293B),
-                    hintText: 'Enter 6-digit Room Code from TV',
-                    isDense: true,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(10),
-                      borderSide: BorderSide.none,
-                    ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(
+                        value: false,
+                        icon: Icon(Icons.wifi, size: 16),
+                        label: Text('Home Wi-Fi', style: TextStyle(fontSize: 12)),
+                      ),
+                      ButtonSegment(
+                        value: true,
+                        icon: Icon(Icons.cloud_done, size: 16),
+                        label: Text('Any Network (Room Code)', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                    selected: {_useRelayMode},
+                    onSelectionChanged: (s) => setState(() => _useRelayMode = s.first),
                   ),
-                )
-              else
+                ),
+                const SizedBox(height: 10),
+                if (_useRelayMode)
+                  TextField(
+                    controller: _roomCodeController,
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                      filled: true,
+                      fillColor: const Color(0xFF1E293B),
+                      hintText: 'Enter 6-digit Room Code from TV',
+                      isDense: true,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  )
+                else
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _urlController,
+                          decoration: InputDecoration(
+                            filled: true,
+                            fillColor: const Color(0xFF1E293B),
+                            hintText: 'http://<TV-IP>:8080',
+                            isDense: true,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      GlowBubbleButton(
+                        onPressed: _scanning ? null : _scanWifiForTvs,
+                        icon: Icons.wifi_find,
+                        label: _scanning ? '...' : 'Scan',
+                        backgroundColor: const Color(0xFF334155),
+                        glowColor: const Color(0xFF38BDF8),
+                        compact: true,
+                      ),
+                    ],
+                  ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GlowBubbleButton(
+                        onPressed: _connect,
+                        icon: Icons.play_arrow_rounded,
+                        label: _connected ? 'Reconnect' : 'Connect Live',
+                        backgroundColor: const Color(0xFF0284C7),
+                        glowColor: const Color(0xFF38BDF8),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GlowBubbleButton(
+                      onPressed: _saveCurrentConnection,
+                      icon: Icons.bookmark_add_rounded,
+                      label: 'Save',
+                      backgroundColor: const Color(0xFF0F766E),
+                      glowColor: const Color(0xFF2DD4BF),
+                    ),
+                    const SizedBox(width: 8),
+                    GlowBubbleButton(
+                      onPressed: _connected ? () => _disconnect() : null,
+                      icon: Icons.link_off,
+                      label: 'Stop',
+                      backgroundColor: const Color(0xFF475569),
+                      glowColor: const Color(0xFF94A3B8),
+                    ),
+                  ],
+                ),
+                if (_savedTvs.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (var i = 0; i < _savedTvs.length; i++)
+                        InputChip(
+                          avatar: Icon(
+                            _savedTvs[i].useRelay ? Icons.cloud_done : Icons.wifi,
+                            size: 15,
+                            color: const Color(0xFF38BDF8),
+                          ),
+                          label: Text(
+                            _savedTvs[i].useRelay
+                                ? '${_savedTvs[i].name} (${_savedTvs[i].roomCode})'
+                                : '${_savedTvs[i].name} (${_savedTvs[i].url.replaceFirst('http://', '')})',
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          onPressed: () {
+                            setState(() {
+                              _useRelayMode = _savedTvs[i].useRelay;
+                              if (_savedTvs[i].url.isNotEmpty) {
+                                _urlController.text = _savedTvs[i].url;
+                              }
+                              if (_savedTvs[i].roomCode.isNotEmpty) {
+                                _roomCodeController.text = _savedTvs[i].roomCode;
+                              }
+                            });
+                            _connect();
+                          },
+                          onDeleted: () => _deleteSavedConnection(i),
+                          backgroundColor: const Color(0xFF1E293B),
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 14),
+                // Live TV Video + Audio Preview
+                Container(
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: Colors.black,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: _locked
+                          ? const Color(0xFFEF4444)
+                          : (_reachabilityOk ? const Color(0xFF38BDF8) : const Color(0xFF334155)),
+                      width: 1.4,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: (_reachabilityOk ? const Color(0xFF0284C7) : Colors.black)
+                            .withValues(alpha: 0.28),
+                        blurRadius: 18,
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.circle,
+                              size: 9,
+                              color: _reachabilityOk
+                                  ? (_castingOnTv ? const Color(0xFF22C55E) : const Color(0xFFF59E0B))
+                                  : const Color(0xFF64748B),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                !_connected
+                                    ? 'TV Screen (Disconnected)'
+                                    : (_reachabilityOk
+                                        ? '$_deviceName • $_fps FPS • ${_tvAudioActive && _audioEnabled ? 'Audio ON' : (_tvAudioError.isNotEmpty ? _tvAudioError : 'Audio OFF')}'
+                                        : 'Connecting...'),
+                                style: const TextStyle(fontSize: 12, color: Color(0xFFCBD5E1)),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              onPressed: _toggleAudio,
+                              icon: Icon(
+                                _audioEnabled ? Icons.volume_up : Icons.volume_off,
+                                size: 20,
+                                color: _audioEnabled ? const Color(0xFF38BDF8) : const Color(0xFF64748B),
+                              ),
+                            ),
+                            if (_connected)
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                onPressed: _openFullscreenStream,
+                                icon: const Icon(Icons.fullscreen, size: 22),
+                              ),
+                          ],
+                        ),
+                      ),
+                      AspectRatio(
+                        aspectRatio: 16 / 9,
+                        child: ClipRRect(
+                          borderRadius: const BorderRadius.vertical(bottom: Radius.circular(15)),
+                          child: LayoutBuilder(
+                            builder: (context, constraints) => GestureDetector(
+                              onTapDown: (d) => _sendTapOnVideo(d, constraints),
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  ValueListenableBuilder<Uint8List?>(
+                                    valueListenable: _frameNotifier,
+                                    builder: (_, bytes, _) {
+                                      if (bytes != null) {
+                                        return Image.memory(
+                                          bytes,
+                                          gaplessPlayback: true,
+                                          fit: BoxFit.contain,
+                                        );
+                                      }
+                                      return Center(
+                                        child: Text(
+                                          _connected
+                                              ? (_castingOnTv
+                                                  ? 'Loading live TV frames...'
+                                                  : 'TV connected — tap Start Cast on TV or Request below')
+                                              : 'Tap Connect Live to mirror TV',
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                  if (_connected && !_castingOnTv)
+                                    Positioned(
+                                      bottom: 10,
+                                      left: 12,
+                                      right: 12,
+                                      child: Center(
+                                        child: GlowBubbleButton(
+                                          onPressed: () => _sendCommand(
+                                            'action=request_cast',
+                                            'Cast requested on TV',
+                                          ),
+                                          icon: Icons.cast_connected,
+                                          label: 'Tap to Request TV Cast',
+                                          backgroundColor: const Color(0xFF0284C7),
+                                          glowColor: const Color(0xFF38BDF8),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                // Timer, Lock & Real-Time Turn Off Box
+                _premiumCard(
+                  borderColor: _locked ? const Color(0xFFEF4444) : const Color(0xFF334155),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Timer: $timerLabel  •  AI Safety: $_safetyScore/100 ($_eyeStrainRisk)',
+                        style: const TextStyle(color: Color(0xFFFBBF24), fontWeight: FontWeight.w600),
+                      ),
+                      if (_timerRemainingSec > 0) ...[
+                        const SizedBox(height: 6),
+                        LinearProgressIndicator(
+                          value: progress,
+                          minHeight: 6,
+                          backgroundColor: const Color(0xFF0F172A),
+                          valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFFFBBF24)),
+                        ),
+                      ],
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          GlowBubbleButton(
+                            onPressed: () => _sendCommand('action=timer&minutes=15', '15m timer'),
+                            backgroundColor: const Color(0xFFD97706),
+                            glowColor: const Color(0xFFFBBF24),
+                            label: '15m',
+                            compact: true,
+                          ),
+                          GlowBubbleButton(
+                            onPressed: () => _sendCommand('action=timer&minutes=30', '30m timer'),
+                            backgroundColor: const Color(0xFFD97706),
+                            glowColor: const Color(0xFFFBBF24),
+                            label: '30m',
+                            compact: true,
+                          ),
+                          GlowBubbleButton(
+                            onPressed: () => _sendCommand('action=timer&minutes=60', '60m timer'),
+                            backgroundColor: const Color(0xFFD97706),
+                            glowColor: const Color(0xFFFBBF24),
+                            label: '60m',
+                            compact: true,
+                          ),
+                          GlowBubbleButton(
+                            onPressed: () => _sendCommand('action=cancel_timer', 'Timer cleared'),
+                            backgroundColor: const Color(0xFF475569),
+                            glowColor: const Color(0xFF94A3B8),
+                            label: 'Clear',
+                            compact: true,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: GlowBubbleButton(
+                              onPressed: () => _sendCommand('action=stop', 'TV Locked'),
+                              icon: Icons.lock,
+                              label: 'Lock TV',
+                              backgroundColor: const Color(0xFFDC2626),
+                              glowColor: const Color(0xFFF87171),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: GlowBubbleButton(
+                              onPressed: () => _sendCommand('action=start', 'TV Unlocked'),
+                              icon: Icons.lock_open,
+                              label: 'Unlock TV',
+                              backgroundColor: const Color(0xFF16A34A),
+                              glowColor: const Color(0xFF4ADE80),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: GlowBubbleButton(
+                              onPressed: () => _sendCommand('action=key&code=sleep', 'Sleep screen sent'),
+                              icon: Icons.bedtime_rounded,
+                              label: 'Sleep Screen',
+                              backgroundColor: const Color(0xFF334155),
+                              glowColor: const Color(0xFF818CF8),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: GlowBubbleButton(
+                              onPressed: _confirmPowerOffTv,
+                              icon: Icons.power_settings_new_rounded,
+                              label: 'Turn Off Box',
+                              backgroundColor: const Color(0xFF991B1B),
+                              glowColor: const Color(0xFFEF4444),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                // Advanced Premium Options
+                _premiumCard(
+                  borderColor: const Color(0xFF0284C7).withValues(alpha: 0.55),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Row(
+                        children: [
+                          Icon(Icons.workspace_premium_rounded, color: Color(0xFFFBBF24), size: 20),
+                          SizedBox(width: 8),
+                          Text(
+                            'Premium Controls & Cast Persistence',
+                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          const Text('Quality:', style: TextStyle(fontSize: 12, color: Color(0xFFCBD5E1))),
+                          const SizedBox(width: 8),
+                          for (final q in const ['low', 'medium', 'high']) ...[
+                            GlowBubbleButton(
+                              onPressed: () {
+                                setState(() => _qualityLevel = q);
+                                _sendCommand('action=quality&level=$q', 'Quality: ${q.toUpperCase()}');
+                              },
+                              label: q == 'high' ? 'HD 720p' : q.toUpperCase(),
+                              backgroundColor: _qualityLevel == q
+                                  ? const Color(0xFF0284C7)
+                                  : const Color(0xFF1E293B),
+                              glowColor: const Color(0xFF38BDF8),
+                              compact: true,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Text(
+                            'Audio Boost: ${_audioGain.toStringAsFixed(1)}x',
+                            style: const TextStyle(fontSize: 12, color: Color(0xFFCBD5E1)),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              value: _audioGain,
+                              min: 1.0,
+                              max: 2.5,
+                              divisions: 6,
+                              onChanged: (v) {
+                                setState(() => _audioGain = v);
+                                _nativeChannel.invokeMethod('setAudioGain', {'gain': v});
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                      SwitchListTile.adaptive(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Night / Eye-Care Filter on TV', style: TextStyle(fontSize: 13)),
+                        value: _nightFilter,
+                        onChanged: (v) {
+                          setState(() => _nightFilter = v);
+                          _sendCommand(
+                            'action=night_filter&enabled=${v ? 1 : 0}',
+                            v ? 'Night filter ON' : 'Night filter OFF',
+                          );
+                        },
+                      ),
+                      SwitchListTile.adaptive(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Auto-Connect Saved TV on Launch', style: TextStyle(fontSize: 13)),
+                        value: _autoConnectOnLaunch,
+                        onChanged: (v) {
+                          setState(() => _autoConnectOnLaunch = v);
+                          _savePref('auto_connect', v.toString());
+                        },
+                      ),
+                      SwitchListTile.adaptive(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Persistent Cast (Avoid Repeated "Start Now")',
+                          style: TextStyle(fontSize: 13),
+                        ),
+                        subtitle: const Text(
+                          'Keeps TV session alive + auto-confirms when Accessibility is ON',
+                          style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+                        ),
+                        value: _persistentCast,
+                        onChanged: (v) {
+                          setState(() => _persistentCast = v);
+                          _savePref('persistent_cast', v.toString());
+                          _sendCommand(
+                            'action=set_persistent_cast&enabled=${v ? 1 : 0}',
+                            v ? 'Persistent Cast ON' : 'Persistent Cast OFF',
+                          );
+                        },
+                      ),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: _showZeroPromptGuide,
+                          icon: const Icon(Icons.terminal, size: 16),
+                          label: const Text(
+                            'Zero-Prompt ADB Setup Guide',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                // Remote Control (Touch / Mouse)
+                _premiumCard(
+                  borderColor: const Color(0xFF334155),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            _mouseMode ? 'Remote: Mouse' : 'Remote: Touch',
+                            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                          ),
+                          SegmentedButton<bool>(
+                            segments: const [
+                              ButtonSegment(value: false, label: Text('Touch', style: TextStyle(fontSize: 11))),
+                              ButtonSegment(value: true, label: Text('Mouse', style: TextStyle(fontSize: 11))),
+                            ],
+                            selected: {_mouseMode},
+                            onSelectionChanged: (s) => setState(() => _mouseMode = s.first),
+                          ),
+                        ],
+                      ),
+                      if (_connected && !_remoteControlReady) ...[
+                        const SizedBox(height: 4),
+                        const Text(
+                          'Enable Touch/Mouse on TV Client to inject clicks.',
+                          style: TextStyle(fontSize: 11, color: Color(0xFFFBBF24)),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      LayoutBuilder(
+                        builder: (ctx, box) {
+                          final padSize = Size(box.maxWidth, 96);
+                          return GestureDetector(
+                            onTap: () => _sendCommand(
+                              _mouseMode ? 'action=mouse_click' : 'action=touch&x=0.5&y=0.5',
+                              'Tap',
+                              silent: true,
+                            ),
+                            onPanUpdate: _mouseMode ? (d) => _handleMousePanUpdate(d, padSize) : null,
+                            child: Container(
+                              width: double.infinity,
+                              height: 96,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF050816),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: const Color(0xFF334155)),
+                              ),
+                              child: Center(
+                                child: Text(
+                                  _mouseMode
+                                      ? 'Drag to move TV pointer • Tap to Click'
+                                      : 'Tap TV video above or here to select',
+                                  style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          if (_mouseMode)
+                            GlowBubbleButton(
+                              onPressed: () => _sendCommand('action=mouse_click', 'Click'),
+                              label: 'Click',
+                              backgroundColor: const Color(0xFF0284C7),
+                              compact: true,
+                            ),
+                          GlowBubbleButton(
+                            onPressed: () => _sendCommand('action=key&code=back', 'Back', silent: true),
+                            label: 'Back',
+                            backgroundColor: const Color(0xFF334155),
+                            compact: true,
+                          ),
+                          GlowBubbleButton(
+                            onPressed: () => _sendCommand('action=key&code=home', 'Home', silent: true),
+                            label: 'Home',
+                            backgroundColor: const Color(0xFF334155),
+                            compact: true,
+                          ),
+                          GlowBubbleButton(
+                            onPressed: () => _sendCommand('action=key&code=vol_down', 'Vol-', silent: true),
+                            label: 'Vol-',
+                            backgroundColor: const Color(0xFF334155),
+                            compact: true,
+                          ),
+                          GlowBubbleButton(
+                            onPressed: () => _sendCommand('action=key&code=vol_up', 'Vol+', silent: true),
+                            label: 'Vol+',
+                            backgroundColor: const Color(0xFF334155),
+                            compact: true,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                // Messages
                 Row(
                   children: [
                     Expanded(
                       child: TextField(
-                        controller: _urlController,
+                        controller: _messageController,
                         decoration: InputDecoration(
                           filled: true,
                           fillColor: const Color(0xFF1E293B),
-                          hintText: 'http://<TV-IP>:8080',
+                          hintText: 'Message for TV screen...',
                           isDense: true,
                           border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(10),
+                            borderRadius: BorderRadius.circular(12),
                             borderSide: BorderSide.none,
                           ),
                         ),
                       ),
                     ),
                     const SizedBox(width: 8),
-                    ElevatedButton.icon(
-                      onPressed: _scanning ? null : _scanWifiForTvs,
-                      icon: const Icon(Icons.wifi_find, size: 18),
-                      label: Text(_scanning ? '...' : 'Scan'),
-                      style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF334155)),
+                    GlowBubbleButton(
+                      onPressed: () {
+                        _sendMessageText(_messageController.text);
+                        _messageController.clear();
+                      },
+                      icon: Icons.send_rounded,
+                      label: 'Send',
+                      backgroundColor: const Color(0xFF7C3AED),
+                      glowColor: const Color(0xFFA78BFA),
                     ),
                   ],
                 ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: _connect,
-                      icon: const Icon(Icons.play_arrow),
-                      label: Text(_connected ? 'Reconnect' : 'Connect Live'),
-                      style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: _connected ? () => _disconnect() : null,
-                      icon: const Icon(Icons.link_off),
-                      label: const Text('Disconnect'),
-                      style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF475569)),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              // Live TV Video + Audio Preview
-              Container(
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: Colors.black,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: _locked
-                        ? const Color(0xFFEF4444)
-                        : (_reachabilityOk ? const Color(0xFF0284C7) : const Color(0xFF334155)),
-                  ),
-                ),
-                child: Column(
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      child: Row(
+                    for (final preset in const [
+                      'Eye break! 5 min.',
+                      'Dinner is ready!',
+                      '5 minutes left!',
+                      'Bedtime soon!',
+                    ])
+                      GlowBubbleButton(
+                        onPressed: () => _sendMessageText(preset),
+                        backgroundColor: const Color(0xFF334155),
+                        glowColor: const Color(0xFF38BDF8),
+                        label: preset,
+                        compact: true,
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                // Gemini 3.6 Android Agent
+                _premiumCard(
+                  borderColor: const Color(0xFF6366F1),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
                         children: [
-                          Icon(
-                            Icons.circle,
-                            size: 9,
-                            color: _reachabilityOk
-                                ? (_castingOnTv ? const Color(0xFF22C55E) : const Color(0xFFF59E0B))
-                                : const Color(0xFF64748B),
+                          const Icon(Icons.auto_awesome, color: Color(0xFFA5B4FC), size: 20),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text(
+                              'Gemini 3.6 Android Agent',
+                              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                          DropdownButton<String>(
+                            value: _geminiModel,
+                            underline: const SizedBox.shrink(),
+                            items: const [
+                              DropdownMenuItem(value: 'gemini-3.6-flash', child: Text('3.6-flash', style: TextStyle(fontSize: 12))),
+                              DropdownMenuItem(value: 'gemini-3.6-pro', child: Text('3.6-pro', style: TextStyle(fontSize: 12))),
+                              DropdownMenuItem(value: 'gemini-2.5-flash', child: Text('2.5-flash', style: TextStyle(fontSize: 12))),
+                              DropdownMenuItem(value: 'gemini-2.5-pro', child: Text('2.5-pro', style: TextStyle(fontSize: 12))),
+                            ],
+                            onChanged: (v) {
+                              if (v != null) {
+                                setState(() => _geminiModel = v);
+                                if (_rememberGeminiKey) _savePref('gemini_model', v);
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _geminiKeyController,
+                              obscureText: true,
+                              decoration: InputDecoration(
+                                filled: true,
+                                fillColor: const Color(0xFF050816),
+                                hintText: 'Gemini API Key (AIza...)',
+                                isDense: true,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide.none,
+                                ),
+                              ),
+                            ),
                           ),
                           const SizedBox(width: 8),
+                          GlowBubbleButton(
+                            onPressed: () {
+                              if (_rememberGeminiKey) {
+                                _savePref('gemini_api_key', _geminiKeyController.text.trim());
+                                _savePref('gemini_model', _geminiModel);
+                                _showSnack('Gemini API key remembered');
+                              } else {
+                                _savePref('gemini_api_key', '');
+                                _showSnack('Using key for this session only');
+                              }
+                            },
+                            label: 'Save',
+                            backgroundColor: const Color(0xFF4F46E5),
+                            glowColor: const Color(0xFF818CF8),
+                            compact: true,
+                          ),
+                        ],
+                      ),
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        title: const Text('Remember API key on this device', style: TextStyle(fontSize: 12)),
+                        value: _rememberGeminiKey,
+                        onChanged: (v) {
+                          final val = v ?? true;
+                          setState(() => _rememberGeminiKey = val);
+                          _savePref('remember_gemini_key', val.toString());
+                          if (val) {
+                            _savePref('gemini_api_key', _geminiKeyController.text.trim());
+                            _savePref('gemini_model', _geminiModel);
+                          } else {
+                            _savePref('gemini_api_key', '');
+                          }
+                        },
+                      ),
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        title: const Text(
+                          'Agent Auto-Control (allow Lock / 15m Timer / Break Alert)',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                        value: _geminiAutoAction,
+                        onChanged: (v) => setState(() => _geminiAutoAction = v ?? false),
+                      ),
+                      Row(
+                        children: [
                           Expanded(
-                            child: Text(
-                              !_connected
-                                  ? 'TV Screen (Disconnected)'
-                                  : (_reachabilityOk
-                                      ? '$_deviceName • $_fps FPS • ${_tvAudioActive && _audioEnabled ? 'Audio ON' : 'Audio OFF'}'
-                                      : 'Connecting...'),
-                              style: const TextStyle(fontSize: 12, color: Color(0xFFCBD5E1)),
+                            child: TextField(
+                              controller: _geminiPromptController,
+                              decoration: InputDecoration(
+                                filled: true,
+                                fillColor: const Color(0xFF050816),
+                                hintText: 'Ask Gemini 3.6 about TV...',
+                                isDense: true,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide.none,
+                                ),
+                              ),
                             ),
                           ),
+                          const SizedBox(width: 6),
                           IconButton(
-                            visualDensity: VisualDensity.compact,
-                            onPressed: _toggleAudio,
-                            icon: Icon(
-                              _audioEnabled ? Icons.volume_up : Icons.volume_off,
-                              size: 20,
-                            ),
+                            onPressed: _geminiBusy ? null : _voiceAskGemini,
+                            icon: const Icon(Icons.mic, color: Color(0xFFA5B4FC)),
+                            tooltip: 'Voice command',
                           ),
-                          if (_connected)
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              onPressed: _openFullscreenStream,
-                              icon: const Icon(Icons.fullscreen, size: 22),
+                          GlowBubbleButton(
+                            onPressed: _geminiBusy
+                                ? null
+                                : () {
+                                    final p = _geminiPromptController.text;
+                                    _askGemini(customPrompt: p.isEmpty ? null : p);
+                                  },
+                            backgroundColor: const Color(0xFF6366F1),
+                            glowColor: const Color(0xFFA5B4FC),
+                            label: _geminiBusy ? '...' : 'Analyze',
+                            compact: true,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final qp in const [
+                            'Is this safe for kids?',
+                            'Is this educational?',
+                            'Should we take an eye break?',
+                          ])
+                            GlowBubbleButton(
+                              onPressed: _geminiBusy ? null : () => _askGemini(customPrompt: qp),
+                              backgroundColor: const Color(0xFF1E293B),
+                              glowColor: const Color(0xFF818CF8),
+                              label: qp,
+                              compact: true,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                             ),
                         ],
                       ),
-                    ),
-                    AspectRatio(
-                      aspectRatio: 16 / 9,
-                      child: ClipRRect(
-                        borderRadius: const BorderRadius.vertical(bottom: Radius.circular(13)),
-                        child: LayoutBuilder(
-                          builder: (context, constraints) => GestureDetector(
-                            onTapDown: (d) => _sendTapOnVideo(d, constraints),
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                ValueListenableBuilder<Uint8List?>(
-                                  valueListenable: _frameNotifier,
-                                  builder: (_, bytes, _) {
-                                    if (bytes != null) {
-                                      return Image.memory(
-                                        bytes,
-                                        gaplessPlayback: true,
-                                        fit: BoxFit.contain,
-                                      );
-                                    }
-                                    return Center(
-                                      child: Text(
-                                        _connected
-                                            ? (_castingOnTv
-                                                ? 'Loading live TV frames...'
-                                                : 'TV connected — tap Start Cast on TV or Request below')
-                                            : 'Tap Connect Live to mirror TV',
-                                        textAlign: TextAlign.center,
-                                        style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
-                                      ),
-                                    );
-                                  },
-                                ),
-                                if (_connected && !_castingOnTv)
-                                  Positioned(
-                                    bottom: 10,
-                                    left: 12,
-                                    right: 12,
-                                    child: Center(
-                                      child: ElevatedButton.icon(
-                                        onPressed: () => _sendCommand(
-                                          'action=request_cast',
-                                          'Cast requested on TV',
-                                        ),
-                                        icon: const Icon(Icons.cast_connected, size: 18),
-                                        label: const Text('Tap to Request TV Cast'),
-                                        style: ElevatedButton.styleFrom(
-                                          backgroundColor: const Color(0xFF0284C7),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              // Timer & Lock
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Timer: $timerLabel  •  AI Safety: $_safetyScore/100 ($_eyeStrainRisk)',
-                      style: const TextStyle(color: Color(0xFFFBBF24), fontWeight: FontWeight.w600),
-                    ),
-                    if (_timerRemainingSec > 0) ...[
-                      const SizedBox(height: 6),
-                      LinearProgressIndicator(
-                        value: progress,
-                        minHeight: 6,
-                        backgroundColor: const Color(0xFF0F172A),
-                        valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFFFBBF24)),
-                      ),
+                      const SizedBox(height: 8),
+                      Text(_geminiReply, style: const TextStyle(fontSize: 12, color: Color(0xFFE2E8F0))),
                     ],
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        ElevatedButton(
-                          onPressed: () => _sendCommand('action=timer&minutes=15', '15m timer'),
-                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFD97706)),
-                          child: const Text('15m'),
-                        ),
-                        ElevatedButton(
-                          onPressed: () => _sendCommand('action=timer&minutes=30', '30m timer'),
-                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFD97706)),
-                          child: const Text('30m'),
-                        ),
-                        ElevatedButton(
-                          onPressed: () => _sendCommand('action=timer&minutes=60', '60m timer'),
-                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFD97706)),
-                          child: const Text('60m'),
-                        ),
-                        ElevatedButton(
-                          onPressed: () => _sendCommand('action=cancel_timer', 'Timer cleared'),
-                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF475569)),
-                          child: const Text('Clear'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            onPressed: () => _sendCommand('action=stop', 'TV Locked'),
-                            icon: const Icon(Icons.lock),
-                            label: const Text('Lock TV'),
-                            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            onPressed: () => _sendCommand('action=start', 'TV Unlocked'),
-                            icon: const Icon(Icons.lock_open),
-                            label: const Text('Unlock TV'),
-                            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF16A34A)),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              // Remote Control (Touch / Mouse)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          _mouseMode ? 'Remote: Mouse' : 'Remote: Touch',
-                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-                        ),
-                        SegmentedButton<bool>(
-                          segments: const [
-                            ButtonSegment(value: false, label: Text('Touch', style: TextStyle(fontSize: 11))),
-                            ButtonSegment(value: true, label: Text('Mouse', style: TextStyle(fontSize: 11))),
-                          ],
-                          selected: {_mouseMode},
-                          onSelectionChanged: (s) => setState(() => _mouseMode = s.first),
-                        ),
-                      ],
-                    ),
-                    if (_connected && !_remoteControlReady) ...[
-                      const SizedBox(height: 4),
-                      const Text(
-                        'Enable Touch/Mouse on TV Client to inject clicks.',
-                        style: TextStyle(fontSize: 11, color: Color(0xFFFBBF24)),
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                    LayoutBuilder(
-                      builder: (ctx, box) {
-                        final padSize = Size(box.maxWidth, 100);
-                        return GestureDetector(
-                          onTap: () => _sendCommand(
-                            _mouseMode ? 'action=mouse_click' : 'action=touch&x=0.5&y=0.5',
-                            'Tap',
-                            silent: true,
-                          ),
-                          onPanUpdate: _mouseMode ? (d) => _handleMousePanUpdate(d, padSize) : null,
-                          child: Container(
-                            width: double.infinity,
-                            height: 100,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF0F172A),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: const Color(0xFF334155)),
-                            ),
-                            child: Center(
-                              child: Text(
-                                _mouseMode
-                                    ? 'Drag to move TV pointer • Tap to Click'
-                                    : 'Tap TV video above or here to select',
-                                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        if (_mouseMode)
-                          ElevatedButton(
-                            onPressed: () => _sendCommand('action=mouse_click', 'Click'),
-                            child: const Text('Click'),
-                          ),
-                        OutlinedButton(
-                          onPressed: () => _sendCommand('action=key&code=back', 'Back', silent: true),
-                          child: const Text('Back'),
-                        ),
-                        OutlinedButton(
-                          onPressed: () => _sendCommand('action=key&code=home', 'Home', silent: true),
-                          child: const Text('Home'),
-                        ),
-                        OutlinedButton(
-                          onPressed: () => _sendCommand('action=key&code=vol_down', 'Vol-', silent: true),
-                          child: const Text('Vol-'),
-                        ),
-                        OutlinedButton(
-                          onPressed: () => _sendCommand('action=key&code=vol_up', 'Vol+', silent: true),
-                          child: const Text('Vol+'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              // Messages
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _messageController,
-                      decoration: InputDecoration(
-                        filled: true,
-                        fillColor: const Color(0xFF1E293B),
-                        hintText: 'Message for TV screen...',
-                        isDense: true,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide.none,
-                        ),
-                      ),
-                    ),
                   ),
-                  const SizedBox(width: 8),
-                  ElevatedButton(
-                    onPressed: () {
-                      _sendMessageText(_messageController.text);
-                      _messageController.clear();
-                    },
-                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF7C3AED)),
-                    child: const Text('Send'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final preset in const [
-                    'Eye break! 5 min.',
-                    'Dinner is ready!',
-                    '5 minutes left!',
-                    'Bedtime soon!',
-                  ])
-                    ElevatedButton(
-                      onPressed: () => _sendMessageText(preset),
-                      style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF334155)),
-                      child: Text(preset, style: const TextStyle(fontSize: 11)),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              // Gemini AI Agent
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFF6366F1)),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.auto_awesome, color: Color(0xFFA5B4FC), size: 20),
-                        const SizedBox(width: 8),
-                        const Expanded(
-                          child: Text(
-                            'Gemini AI Agent',
-                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                        DropdownButton<String>(
-                          value: _geminiModel,
-                          underline: const SizedBox.shrink(),
-                          items: const [
-                            DropdownMenuItem(value: 'gemini-2.5-flash', child: Text('2.5-flash', style: TextStyle(fontSize: 12))),
-                            DropdownMenuItem(value: 'gemini-2.0-flash', child: Text('2.0-flash', style: TextStyle(fontSize: 12))),
-                          ],
-                          onChanged: (v) {
-                            if (v != null) setState(() => _geminiModel = v);
-                          },
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _geminiKeyController,
-                            obscureText: true,
-                            decoration: InputDecoration(
-                              filled: true,
-                              fillColor: const Color(0xFF0F172A),
-                              hintText: 'Gemini API Key (AIza...)',
-                              isDense: true,
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(8),
-                                borderSide: BorderSide.none,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        ElevatedButton(
-                          onPressed: () {
-                            _savePref('gemini_api_key', _geminiKeyController.text.trim());
-                            _showSnack('API key saved');
-                          },
-                          child: const Text('Save'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _geminiPromptController,
-                            decoration: InputDecoration(
-                              filled: true,
-                              fillColor: const Color(0xFF0F172A),
-                              hintText: 'Ask Gemini about TV...',
-                              isDense: true,
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(8),
-                                borderSide: BorderSide.none,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        ElevatedButton(
-                          onPressed: _geminiBusy
-                              ? null
-                              : () {
-                                  final p = _geminiPromptController.text;
-                                  _askGemini(customPrompt: p.isEmpty ? null : p);
-                                },
-                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF6366F1)),
-                          child: Text(_geminiBusy ? '...' : 'Analyze'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Text(_geminiReply, style: const TextStyle(fontSize: 12, color: Color(0xFFE2E8F0))),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
