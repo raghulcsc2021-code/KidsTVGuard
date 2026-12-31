@@ -126,6 +126,12 @@ class TvScreenCastService : Service() {
     @Volatile private var upnpMapped: Boolean = false
     @Volatile private var publicIp: String = ""
     @Volatile private var portForwardStatus: String = "Checking router UPnP port forwarding..."
+    @Volatile private var roomCode: String = ""
+    @Volatile private var relayConnected: Boolean = false
+    @Volatile private var relayStatus: String = "Starting Cloud Relay..."
+    private var mqttRelay: MqttRelayClient? = null
+    private var lastRelayFrameMs: Long = 0L
+    private var lastRelayStatusMs: Long = 0L
 
     @Volatile private var safetyScore: Int = 100
     @Volatile private var eyeStrainRisk: String = "LOW"
@@ -155,6 +161,7 @@ class TvScreenCastService : Service() {
                     rapidSceneChanges = 0
                     isLocked = false
                     isLockedNow = false
+                    initAndStartRelay()
                     startHttpServer()
                     startDiscoveryServer()
                     startTickerLoop()
@@ -244,6 +251,68 @@ class TvScreenCastService : Service() {
         } catch (_: Exception) {
         }
         return ""
+    }
+
+    private fun initAndStartRelay() {
+        val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+        var code = prefs.getString("room_code", null)
+        if (code.isNullOrBlank() || code.length != 6) {
+            code = (100000 + kotlin.random.Random.nextInt(899999)).toString()
+            prefs.edit().putString("room_code", code).apply()
+        }
+        roomCode = code
+        mqttRelay?.stop()
+        mqttRelay = MqttRelayClient(
+            roomCode = code,
+            onCommand = { query ->
+                val params = query.split("&").mapNotNull {
+                    val kv = it.split("=", limit = 2)
+                    if (kv.size == 2) kv[0] to URLDecoder.decode(kv[1], "UTF-8") else null
+                }.toMap()
+                val action = params["action"] ?: ""
+                val minutes = params["minutes"]?.toIntOrNull() ?: 15
+                val text = params["text"]
+                mainHandler.post {
+                    applyCommand(action, minutes, text, params)
+                }
+            },
+            onStateChanged = { ok, msg ->
+                relayConnected = ok
+                relayStatus = msg
+                publishStatus()
+            }
+        ).also { it.start() }
+    }
+
+    private fun showCastPromptNotification() {
+        try {
+            val manager = getSystemService(NotificationManager::class.java) ?: return
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_REQUEST_CAST, true)
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                2,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, ALERT_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this).setPriority(Notification.PRIORITY_HIGH)
+            }
+            val notif = builder
+                .setContentTitle("Parent Requested Screen Cast")
+                .setContentText("Tap here to start TV screen mirroring")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            manager.notify(ALERT_NOTIF_ID + 1, notif)
+        } catch (_: Exception) {
+        }
     }
 
     private fun refreshPortForwardAsync() {
@@ -415,10 +484,15 @@ class TvScreenCastService : Service() {
                         }
                         val out = ByteArrayOutputStream(32 * 1024)
                         cropped.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
-                        latestJpeg.set(out.toByteArray())
+                        val jpegBytes = out.toByteArray()
+                        latestJpeg.set(jpegBytes)
                         frameSeq.incrementAndGet()
                         synchronized(frameLock) {
                             frameLock.notifyAll()
+                        }
+                        if (relayConnected && now - lastRelayFrameMs >= 200L) {
+                            lastRelayFrameMs = now
+                            executor.execute { mqttRelay?.publishFrame(jpegBytes) }
                         }
 
                         frameCounter++
@@ -911,6 +985,9 @@ class TvScreenCastService : Service() {
             put("publicIp", publicIp)
             put("upnpMapped", upnpMapped)
             put("portForwardStatus", portForwardStatus)
+            put("roomCode", roomCode)
+            put("relayConnected", relayConnected)
+            put("relayStatus", relayStatus)
         }.toString()
     }
 
@@ -967,6 +1044,7 @@ class TvScreenCastService : Service() {
             }
             "request_cast" -> {
                 if (!casting.get()) {
+                    showCastPromptNotification()
                     bringLockScreenToFront(requestCast = true)
                 }
             }
@@ -1063,6 +1141,11 @@ class TvScreenCastService : Service() {
             putExtra(EXTRA_JSON, json)
         }
         sendBroadcast(intent)
+        val now = System.currentTimeMillis()
+        if (relayConnected && now - lastRelayStatusMs >= 1800L) {
+            lastRelayStatusMs = now
+            executor.execute { mqttRelay?.publishStatus(json) }
+        }
     }
 
     private fun serveJson(out: OutputStream, json: String) {
@@ -1098,6 +1181,8 @@ class TvScreenCastService : Service() {
         running.set(false)
         isServiceRunning = false
         isLockedNow = false
+        mqttRelay?.stop()
+        mqttRelay = null
         synchronized(frameLock) {
             frameLock.notifyAll()
         }

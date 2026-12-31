@@ -49,6 +49,9 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
   String _publicIp = '';
   bool _upnpMapped = false;
   String _portForwardStatus = 'UPnP Port Forward: idle';
+  String _roomCode = '';
+  bool _relayConnected = false;
+  String _relayStatus = 'Starting Cloud Relay...';
   bool _running = false;
   bool _casting = false;
   bool _audioActive = false;
@@ -157,6 +160,9 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         _publicIp = (data['publicIp'] as String?) ?? _publicIp;
         _upnpMapped = (data['upnpMapped'] as bool?) ?? _upnpMapped;
         _portForwardStatus = (data['portForwardStatus'] as String?) ?? _portForwardStatus;
+        _roomCode = (data['roomCode'] as String?) ?? _roomCode;
+        _relayConnected = (data['relayConnected'] as bool?) ?? _relayConnected;
+        _relayStatus = (data['relayStatus'] as String?) ?? _relayStatus;
         final localIp = data['localIp'] as String?;
         if (localIp != null && localIp.isNotEmpty && localIp != '0.0.0.0') {
           _ipAddress = localIp;
@@ -327,6 +333,43 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
                               color: Color(0xFF38BDF8),
                             ),
                           ),
+                          if (_roomCode.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0F172A),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: _relayConnected
+                                      ? const Color(0xFF22C55E)
+                                      : const Color(0xFFF59E0B),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.cloud_done,
+                                    size: 18,
+                                    color: _relayConnected
+                                        ? const Color(0xFF22C55E)
+                                        : const Color(0xFFF59E0B),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'Any-Network Room Code: $_roomCode  •  $_relayStatus',
+                                      style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.bold,
+                                        color: Color(0xFFFDE68A),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                           if (_ipv6Address.isNotEmpty) ...[
                             const SizedBox(height: 4),
                             Text(

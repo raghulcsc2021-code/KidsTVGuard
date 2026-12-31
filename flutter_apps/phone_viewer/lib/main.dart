@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'mqtt_relay.dart';
+
 void main() {
   runApp(const KidsTvGuardPhoneApp());
 }
@@ -61,6 +63,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   final TextEditingController _urlController =
       TextEditingController(text: 'http://192.168.1.50:8080');
+  final TextEditingController _roomCodeController = TextEditingController();
   final TextEditingController _messageController = TextEditingController();
   final TextEditingController _geminiKeyController = TextEditingController();
   final TextEditingController _geminiPromptController = TextEditingController();
@@ -71,7 +74,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   Timer? _fpsTimer;
   HttpClient? _streamClient;
   StreamSubscription<List<int>>? _streamSub;
+  PhoneMqttRelay? _mqttRelay;
   bool _streamActive = false;
+  bool _useRelayMode = false;
 
   bool _connected = false;
   bool _reachabilityOk = false;
@@ -147,12 +152,16 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     try {
       final savedKey = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'gemini_api_key'});
       final savedUrl = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'last_tv_url'});
+      final savedRoom = await _nativeChannel.invokeMethod<String>('getPref', {'key': 'last_room_code'});
       if (!mounted) return;
       if (savedKey != null && savedKey.isNotEmpty) {
         _geminiKeyController.text = savedKey;
       }
       if (savedUrl != null && savedUrl.isNotEmpty) {
         _urlController.text = savedUrl;
+      }
+      if (savedRoom != null && savedRoom.isNotEmpty) {
+        _roomCodeController.text = savedRoom;
       }
     } catch (_) {}
   }
@@ -268,6 +277,58 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   void _connect() {
     _disconnect(silent: true);
+
+    if (_useRelayMode) {
+      final code = _roomCodeController.text.trim();
+      if (code.length < 4) {
+        _showSnack('Enter the 6-digit Room Code shown on TV');
+        return;
+      }
+      _savePref('last_room_code', code);
+      setState(() {
+        _connected = true;
+        _streamPaused = false;
+        _reachabilityOk = false;
+      });
+      _addLog('Connecting via Cloud Relay (Room: $code)...');
+
+      _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || !_connected) return;
+        if (_timerRemainingSec > 0) {
+          setState(() => _timerRemainingSec--);
+        }
+      });
+      _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        setState(() {
+          _fps = _framesInWindow;
+          _framesInWindow = 0;
+        });
+      });
+
+      _mqttRelay = PhoneMqttRelay(
+        roomCode: code,
+        onFrame: (jpeg) {
+          if (!_connected || _streamPaused) return;
+          _lastFrameAt = DateTime.now();
+          _framesInWindow++;
+          _frameNotifier.value = jpeg;
+        },
+        onStatusJson: (jsonStr) {
+          try {
+            final data = jsonDecode(jsonStr) as Map<String, dynamic>;
+            _applyStatusMap(data);
+          } catch (_) {}
+        },
+        onStateChanged: (ok, status) {
+          if (!mounted) return;
+          setState(() => _reachabilityOk = ok);
+          _addLog(status);
+        },
+      )..start();
+      return;
+    }
+
     final url = _baseUrl;
     if (url.isEmpty) return;
 
@@ -314,6 +375,8 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     _pollTimer?.cancel();
     _countdownTimer?.cancel();
     _fpsTimer?.cancel();
+    _mqttRelay?.stop();
+    _mqttRelay = null;
     _stopMjpegStream();
     _stopAudio();
     _frameNotifier.value = null;
@@ -472,52 +535,62 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     }
   }
 
+  void _applyStatusMap(Map<String, dynamic> data) {
+    if (!mounted) return;
+    final audioNow = (data['audioActive'] as bool?) ?? false;
+    final room = (data['roomCode'] as String?) ?? '';
+    if (room.isNotEmpty && _roomCodeController.text.trim().isEmpty) {
+      _roomCodeController.text = room;
+      _savePref('last_room_code', room);
+    } else if (room.isNotEmpty) {
+      _savePref('last_room_code', room);
+    }
+    setState(() {
+      _reachabilityOk = true;
+      _castingOnTv = (data['casting'] as bool?) ?? false;
+      _tvAudioActive = audioNow;
+      _remoteControlReady = (data['remoteControlReady'] as bool?) ?? false;
+      _locked = (data['locked'] as bool?) ?? false;
+      _bedtimeAlert = (data['bedtimeAlert'] as bool?) ?? false;
+      _safetyScore = (data['safetyScore'] as num?)?.toInt() ?? 100;
+      _brightnessPct = (data['brightnessPct'] as num?)?.toInt() ?? 0;
+      _blueLightPct = (data['blueLightPct'] as num?)?.toInt() ?? 0;
+      _watchedSeconds = (data['watchedSeconds'] as num?)?.toInt() ?? 0;
+      _rapidSceneChanges = (data['rapidSceneChanges'] as num?)?.toInt() ?? 0;
+      _timerRemainingSec = (data['timerRemainingSec'] as num?)?.toInt() ?? 0;
+      _timerTotalSec = (data['timerTotalSec'] as num?)?.toInt() ?? 0;
+      _eyeStrainRisk = (data['eyeStrainRisk'] as String?) ?? 'LOW';
+      _quality = (data['quality'] as String?) ?? _quality;
+      _deviceName = (data['deviceName'] as String?) ?? _deviceName;
+      _bedtimeStartHour = (data['bedtimeStartHour'] as num?)?.toInt() ?? _bedtimeStartHour;
+      _bedtimeEndHour = (data['bedtimeEndHour'] as num?)?.toInt() ?? _bedtimeEndHour;
+      _dailyLimitMin = (data['dailyLimitMin'] as num?)?.toInt() ?? _dailyLimitMin;
+      _aiSummary = (data['summary'] as String?) ?? _aiSummary;
+      final pubIp = (data['publicIp'] as String?) ?? '';
+      if (pubIp.isNotEmpty) {
+        _remoteUrl = 'http://$pubIp:8080';
+      }
+      final ipv6 = (data['ipv6Address'] as String?) ?? '';
+      if (ipv6.isNotEmpty) {
+        _ipv6Url = 'http://[$ipv6]:8080';
+      }
+      _upnpMapped = (data['upnpMapped'] as bool?) ?? _upnpMapped;
+      _portForwardStatus = (data['portForwardStatus'] as String?) ?? _portForwardStatus;
+    });
+    if (!_useRelayMode && _audioEnabled && audioNow && !_audioStarted) {
+      _startAudio();
+    }
+  }
+
   Future<void> _pollStatus() async {
-    if (!_connected) return;
+    if (!_connected || _useRelayMode) return;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final req = await client.getUrl(Uri.parse('$_baseUrl/status'));
       final res = await req.close();
       final body = await res.transform(utf8.decoder).join();
       final data = jsonDecode(body) as Map<String, dynamic>;
-
-      if (!mounted) return;
-      final audioNow = (data['audioActive'] as bool?) ?? false;
-      setState(() {
-        _reachabilityOk = true;
-        _castingOnTv = (data['casting'] as bool?) ?? false;
-        _tvAudioActive = audioNow;
-        _remoteControlReady = (data['remoteControlReady'] as bool?) ?? false;
-        _locked = (data['locked'] as bool?) ?? false;
-        _bedtimeAlert = (data['bedtimeAlert'] as bool?) ?? false;
-        _safetyScore = (data['safetyScore'] as num?)?.toInt() ?? 100;
-        _brightnessPct = (data['brightnessPct'] as num?)?.toInt() ?? 0;
-        _blueLightPct = (data['blueLightPct'] as num?)?.toInt() ?? 0;
-        _watchedSeconds = (data['watchedSeconds'] as num?)?.toInt() ?? 0;
-        _rapidSceneChanges = (data['rapidSceneChanges'] as num?)?.toInt() ?? 0;
-        _timerRemainingSec = (data['timerRemainingSec'] as num?)?.toInt() ?? 0;
-        _timerTotalSec = (data['timerTotalSec'] as num?)?.toInt() ?? 0;
-        _eyeStrainRisk = (data['eyeStrainRisk'] as String?) ?? 'LOW';
-        _quality = (data['quality'] as String?) ?? _quality;
-        _deviceName = (data['deviceName'] as String?) ?? _deviceName;
-        _bedtimeStartHour = (data['bedtimeStartHour'] as num?)?.toInt() ?? _bedtimeStartHour;
-        _bedtimeEndHour = (data['bedtimeEndHour'] as num?)?.toInt() ?? _bedtimeEndHour;
-        _dailyLimitMin = (data['dailyLimitMin'] as num?)?.toInt() ?? _dailyLimitMin;
-        _aiSummary = (data['summary'] as String?) ?? _aiSummary;
-        final pubIp = (data['publicIp'] as String?) ?? '';
-        if (pubIp.isNotEmpty) {
-          _remoteUrl = 'http://$pubIp:8080';
-        }
-        final ipv6 = (data['ipv6Address'] as String?) ?? '';
-        if (ipv6.isNotEmpty) {
-          _ipv6Url = 'http://[$ipv6]:8080';
-        }
-        _upnpMapped = (data['upnpMapped'] as bool?) ?? _upnpMapped;
-        _portForwardStatus = (data['portForwardStatus'] as String?) ?? _portForwardStatus;
-      });
-      if (_audioEnabled && audioNow && !_audioStarted) {
-        _startAudio();
-      }
+      _applyStatusMap(data);
     } catch (_) {
       if (mounted && _reachabilityOk) {
         setState(() => _reachabilityOk = false);
@@ -528,6 +601,19 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   }
 
   Future<bool> _sendCommand(String query, String label, {bool silent = false}) async {
+    if (_useRelayMode) {
+      if (_mqttRelay == null || !_mqttRelay!.isConnected) {
+        if (!silent) _showSnack('Cloud Relay not connected yet');
+        return false;
+      }
+      _mqttRelay!.sendCommand(query);
+      if (!silent) {
+        _addLog(label);
+        _showSnack(label);
+      }
+      return true;
+    }
+
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final req = await client.getUrl(Uri.parse('$_baseUrl/command?$query'));
@@ -977,6 +1063,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     _disconnect(silent: true, updateUi: false);
     _frameNotifier.dispose();
     _urlController.dispose();
+    _roomCodeController.dispose();
     _messageController.dispose();
     _geminiKeyController.dispose();
     _geminiPromptController.dispose();
@@ -1028,41 +1115,80 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                 ],
               ),
               const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _urlController,
-                      decoration: InputDecoration(
-                        filled: true,
-                        fillColor: const Color(0xFF1E293B),
-                        hintText: 'http://<TV-IP>:8080',
-                        isDense: true,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide.none,
+              SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(
+                      value: false,
+                      icon: Icon(Icons.wifi, size: 16),
+                      label: Text('Home Wi-Fi', style: TextStyle(fontSize: 12)),
+                    ),
+                    ButtonSegment(
+                      value: true,
+                      icon: Icon(Icons.cloud_done, size: 16),
+                      label: Text('Any Network (Room Code)', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                  selected: {_useRelayMode},
+                  onSelectionChanged: (s) {
+                    setState(() => _useRelayMode = s.first);
+                  },
+                ),
+              ),
+              const SizedBox(height: 10),
+              if (_useRelayMode)
+                TextField(
+                  controller: _roomCodeController,
+                  keyboardType: TextInputType.number,
+                  decoration: InputDecoration(
+                    filled: true,
+                    fillColor: const Color(0xFF1E293B),
+                    hintText: 'Enter 6-digit Room Code shown on TV',
+                    prefixIcon: const Icon(Icons.key, size: 18),
+                    isDense: true,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                )
+              else
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _urlController,
+                        decoration: InputDecoration(
+                          filled: true,
+                          fillColor: const Color(0xFF1E293B),
+                          hintText: 'http://<TV-IP>:8080',
+                          isDense: true,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide.none,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  ElevatedButton.icon(
-                    onPressed: _scanning ? null : _scanWifiForTvs,
-                    icon: _scanning
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.wifi_find, size: 18),
-                    label: const Text('Scan'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF334155),
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                    const SizedBox(width: 8),
+                    ElevatedButton.icon(
+                      onPressed: _scanning ? null : _scanWifiForTvs,
+                      icon: _scanning
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.wifi_find, size: 18),
+                      label: const Text('Scan'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF334155),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                      ),
                     ),
-                  ),
-                ],
-              ),
+                  ],
+                ),
               if (_discoveredTvs.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Wrap(
@@ -1288,6 +1414,29 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                                     );
                                   },
                                 ),
+                                if (_connected && !_castingOnTv)
+                                  Positioned(
+                                    bottom: 10,
+                                    left: 12,
+                                    right: 12,
+                                    child: Center(
+                                      child: ElevatedButton.icon(
+                                        onPressed: () => _sendCommand(
+                                          'action=request_cast',
+                                          'Requested screen cast on TV',
+                                        ),
+                                        icon: const Icon(Icons.cast_connected, size: 18),
+                                        label: const Text('Tap to Request TV Cast'),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: const Color(0xFF0284C7),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 16,
+                                            vertical: 10,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 if (_locked)
                                   Positioned(
                                     top: 8,
