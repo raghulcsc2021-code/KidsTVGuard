@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.KeyEvent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -25,11 +26,10 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL = "com.kidstvguard.flutter.tv_client/cast"
         private const val EVENT_CHANNEL = "com.kidstvguard.flutter.tv_client/events"
         private const val REQ_MEDIA_PROJECTION = 4101
-        private const val REQ_NOTIF_PERMISSION = 4102
+        private const val REQ_PERMISSIONS = 4102
     }
 
     private var pendingStartResult: MethodChannel.Result? = null
-    private var pendingPairingCode: String = "000000"
     private var isAttachOnly: Boolean = false
     private var eventSink: EventChannel.EventSink? = null
     private var receiverRegistered = false
@@ -52,6 +52,27 @@ class MainActivity : FlutterActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (TvScreenCastService.isLockedNow) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (TvScreenCastService.isLockedNow) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (TvScreenCastService.isLockedNow) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(TvScreenCastService.EXTRA_REQUEST_CAST, false) == true) {
             isAttachOnly = TvScreenCastService.isServiceRunning
@@ -68,24 +89,23 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "startGuard" -> {
-                        val pairingCode = call.argument<String>("pairingCode") ?: "000000"
                         val requestCast = call.argument<Boolean>("requestCast") ?: true
-                        requestNotificationPermissionIfNeeded()
+                        requestRequiredPermissions()
 
                         if (requestCast) {
                             pendingStartResult = result
-                            pendingPairingCode = pairingCode
                             isAttachOnly = false
                             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                             @Suppress("DEPRECATION")
                             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
                         } else {
-                            startServiceWithoutProjection(pairingCode)
+                            startServiceWithoutProjection()
                             result.success(mapOf("started" to true, "casting" to false))
                         }
                     }
 
                     "enableScreenCast" -> {
+                        requestRequiredPermissions()
                         pendingStartResult = result
                         isAttachOnly = TvScreenCastService.isServiceRunning
                         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -111,6 +131,14 @@ class MainActivity : FlutterActivity() {
 
                     "requestBatteryUnrestricted" -> {
                         requestBatteryOptimizationExemption()
+                        result.success(true)
+                    }
+
+                    "openAccessibilitySettings" -> {
+                        try {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        } catch (_: Exception) {
+                        }
                         result.success(true)
                     }
 
@@ -174,18 +202,24 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF_PERMISSION)
-            }
+    private fun requestRequiredPermissions() {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), REQ_PERMISSIONS)
         }
     }
 
-    private fun startServiceWithoutProjection(pairingCode: String) {
+    private fun startServiceWithoutProjection() {
         val intent = Intent(this, TvScreenCastService::class.java).apply {
             action = TvScreenCastService.ACTION_START
-            putExtra(TvScreenCastService.EXTRA_PAIRING_CODE, pairingCode)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
@@ -209,7 +243,6 @@ class MainActivity : FlutterActivity() {
                     }
                     putExtra(TvScreenCastService.EXTRA_RESULT_CODE, resultCode)
                     putExtra(TvScreenCastService.EXTRA_RESULT_DATA, data)
-                    putExtra(TvScreenCastService.EXTRA_PAIRING_CODE, pendingPairingCode)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(intent)
@@ -219,7 +252,7 @@ class MainActivity : FlutterActivity() {
                 res?.success(mapOf("started" to true, "casting" to true))
             } else {
                 if (!isAttachOnly) {
-                    startServiceWithoutProjection(pendingPairingCode)
+                    startServiceWithoutProjection()
                     res?.success(mapOf("started" to true, "casting" to false))
                 } else {
                     res?.success(mapOf("started" to TvScreenCastService.isServiceRunning, "casting" to false))

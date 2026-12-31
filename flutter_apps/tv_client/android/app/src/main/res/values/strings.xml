@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Allows KidsTVGuard Parent app to control the TV screen with remote touch, mouse cursor, and navigation gestures.</string>
+</resources>

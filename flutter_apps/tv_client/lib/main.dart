@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -49,9 +48,10 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
   String _publicIp = '';
   bool _upnpMapped = false;
   String _portForwardStatus = 'UPnP Port Forward: idle';
-  String _pairingCode = '';
   bool _running = false;
   bool _casting = false;
+  bool _audioActive = false;
+  bool _remoteControlReady = false;
   bool _locked = false;
   int _timerRemainingSec = 0;
   int _timerTotalSec = 0;
@@ -68,7 +68,6 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
   @override
   void initState() {
     super.initState();
-    _pairingCode = (100000 + Random().nextInt(899999)).toString();
     _loadLocalIp();
     _listenServiceEvents();
     _syncInitialServiceState();
@@ -123,6 +122,8 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
       setState(() {
         _running = (data['streaming'] as bool?) ?? _running;
         _casting = (data['casting'] as bool?) ?? _casting;
+        _audioActive = (data['audioActive'] as bool?) ?? _audioActive;
+        _remoteControlReady = (data['remoteControlReady'] as bool?) ?? _remoteControlReady;
         _locked = (data['locked'] as bool?) ?? false;
         _timerRemainingSec = (data['timerRemainingSec'] as num?)?.toInt() ?? 0;
         _timerTotalSec = (data['timerTotalSec'] as num?)?.toInt() ?? 0;
@@ -141,16 +142,12 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         if (localIp != null && localIp.isNotEmpty && localIp != '0.0.0.0') {
           _ipAddress = localIp;
         }
-        final code = data['pairingCode'] as String?;
-        if (code != null && code.isNotEmpty) {
-          _pairingCode = code;
-        }
         if (!_running) {
           _statusText = 'Stopped - TV Guard idle';
         } else if (_locked) {
-          _statusText = 'LOCKED - Waiting for parent unlock';
+          _statusText = 'LOCKED - Waiting for parent unlock on phone';
         } else if (_casting) {
-          _statusText = 'Live Screen Cast & Guard active on port $_port';
+          _statusText = 'Live Screen & Audio Cast active on port $_port';
         } else {
           _statusText = 'TV Guard active (Screen Cast paused) on port $_port';
         }
@@ -162,10 +159,7 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
     try {
       final res = await _castChannel.invokeMapMethod<String, dynamic>(
         'startGuard',
-        {
-          'pairingCode': _pairingCode,
-          'requestCast': requestCast,
-        },
+        {'requestCast': requestCast},
       );
       if (!mounted) return;
       final started = res?['started'] == true;
@@ -174,7 +168,7 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         _running = started;
         _casting = casting;
         _statusText = casting
-            ? 'Live Screen Cast & Guard active on port $_port'
+            ? 'Live Screen & Audio Cast active on port $_port'
             : 'TV Guard active (grant Screen Cast to mirror display)';
       });
     } catch (e) {
@@ -191,7 +185,7 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
       setState(() {
         _casting = casting;
         _statusText = casting
-            ? 'Live Screen Cast & Guard active on port $_port'
+            ? 'Live Screen & Audio Cast active on port $_port'
             : 'Screen Cast permission not granted';
       });
     } catch (e) {
@@ -207,6 +201,7 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
       setState(() {
         _running = false;
         _casting = false;
+        _audioActive = false;
         _locked = false;
         _timerRemainingSec = 0;
         _statusText = 'Stopped - TV Guard idle';
@@ -225,59 +220,6 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         'text': text,
       });
     } catch (_) {}
-  }
-
-  Future<void> _showParentUnlockDialog() async {
-    final controller = TextEditingController();
-    final unlocked = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
-        title: const Text('Parent Unlock'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Enter the 6-digit Pairing Code shown on the TV setup screen to unlock:',
-              style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 13),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              keyboardType: TextInputType.number,
-              obscureText: true,
-              decoration: const InputDecoration(
-                hintText: '6-digit code',
-                filled: true,
-                fillColor: Color(0xFF0F172A),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(ctx, controller.text.trim() == _pairingCode);
-            },
-            child: const Text('Unlock'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-
-    if (unlocked == true) {
-      await _sendLocalCommand('start');
-    } else if (unlocked == false && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Incorrect pairing code')),
-      );
-    }
   }
 
   String _formatDuration(int totalSeconds) {
@@ -305,313 +247,313 @@ class _TvClientHomePageState extends State<TvClientHomePage> {
         ? (_timerRemainingSec / _timerTotalSec).clamp(0.0, 1.0)
         : 0.0;
 
-    return Scaffold(
-      body: SafeArea(
-        child: Stack(
-          children: [
-            SingleChildScrollView(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      const Icon(Icons.tv_rounded, color: Color(0xFF38BDF8), size: 32),
-                      const SizedBox(width: 12),
-                      const Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'KidsTVGuard TV Client',
-                              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
-                            ),
-                            Text(
-                              'Live Screen Cast • Background Timer • On-Device AI Safety',
-                              style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
-                            ),
-                          ],
-                        ),
-                      ),
-                      _StatusChip(
-                        label: _casting ? 'CASTING LIVE' : (_running ? 'GUARD ON' : 'IDLE'),
-                        color: _casting
-                            ? const Color(0xFF22C55E)
-                            : (_running ? const Color(0xFFF59E0B) : const Color(0xFF64748B)),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1E293B),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: _casting ? const Color(0xFF0284C7) : const Color(0xFF334155),
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+    return PopScope(
+      canPop: !_locked,
+      child: Scaffold(
+        body: SafeArea(
+          child: Stack(
+            children: [
+              SingleChildScrollView(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Expanded(
-                              child: Text(
-                                'http://$_ipAddress:$_port',
-                                style: const TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.bold,
-                                  color: Color(0xFF38BDF8),
-                                ),
+                        const Icon(Icons.tv_rounded, color: Color(0xFF38BDF8), size: 32),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'KidsTVGuard TV Client',
+                                style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
                               ),
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF0F172A),
-                                borderRadius: BorderRadius.circular(8),
+                              Text(
+                                'Live Screen + Audio Cast • Background Timer • Remote Control',
+                                style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
                               ),
-                              child: Text(
-                                'PIN: $_pairingCode',
-                                style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold,
-                                  letterSpacing: 2,
-                                  color: Color(0xFFFDE68A),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          _publicIp.isNotEmpty
-                              ? 'Remote (Port-Forward): http://$_publicIp:$_port${_upnpMapped ? ' (UPnP OK)' : ''}'
-                              : _portForwardStatus,
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: _upnpMapped
-                                ? const Color(0xFF4ADE80)
-                                : const Color(0xFF94A3B8),
+                            ],
                           ),
                         ),
-                        const SizedBox(height: 8),
-                        Text(
-                          _statusText,
-                          style: TextStyle(
-                            fontSize: 15,
-                            color: _locked ? const Color(0xFFF87171) : const Color(0xFF22C55E),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            const Icon(Icons.timer_outlined, color: Color(0xFFFBBF24), size: 18),
-                            const SizedBox(width: 8),
-                            Text(
-                              'TV Timer: $timerLabel',
-                              style: const TextStyle(
-                                color: Color(0xFFFBBF24),
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                        if (_timerRemainingSec > 0) ...[
-                          const SizedBox(height: 8),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(6),
-                            child: LinearProgressIndicator(
-                              value: progress,
-                              minHeight: 8,
-                              backgroundColor: const Color(0xFF0F172A),
-                              valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFFFBBF24)),
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 12,
-                          runSpacing: 8,
-                          children: [
-                            _MetricPill(label: 'AI Score', value: '$_safetyScore/100'),
-                            _MetricPill(label: 'Eye Strain', value: _eyeStrainRisk),
-                            _MetricPill(label: 'Brightness', value: '$_brightnessPct%'),
-                            _MetricPill(label: 'Blue Light', value: '$_blueLightPct%'),
-                            _MetricPill(
-                              label: 'Watched',
-                              value: '${_watchedSeconds ~/ 60}m',
-                            ),
-                            if (_bedtimeAlert)
-                              const _MetricPill(
-                                label: 'Bedtime',
-                                value: 'ALERT',
-                                highlight: Color(0xFFF87171),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          _aiSummary,
-                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                        _StatusChip(
+                          label: _casting ? 'CASTING LIVE' : (_running ? 'GUARD ON' : 'IDLE'),
+                          color: _casting
+                              ? const Color(0xFF22C55E)
+                              : (_running ? const Color(0xFFF59E0B) : const Color(0xFF64748B)),
                         ),
                       ],
                     ),
-                  ),
-                  const SizedBox(height: 18),
-                  Wrap(
-                    spacing: 12,
-                    runSpacing: 12,
-                    children: [
-                      ElevatedButton.icon(
-                        onPressed: _running ? null : () => _startGuard(requestCast: true),
-                        icon: const Icon(Icons.cast_connected),
-                        label: const Text('Start TV Guard & Cast'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF0284C7),
-                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                    const SizedBox(height: 20),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(20),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1E293B),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: _casting ? const Color(0xFF0284C7) : const Color(0xFF334155),
                         ),
                       ),
-                      if (_running && !_casting)
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'LAN: http://$_ipAddress:$_port',
+                            style: const TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF38BDF8),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            _publicIp.isNotEmpty
+                                ? 'Remote (Port-Forward): http://$_publicIp:$_port${_upnpMapped ? ' (UPnP OK)' : ''}'
+                                : _portForwardStatus,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: _upnpMapped
+                                  ? const Color(0xFF4ADE80)
+                                  : const Color(0xFF94A3B8),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            _statusText,
+                            style: TextStyle(
+                              fontSize: 15,
+                              color: _locked ? const Color(0xFFF87171) : const Color(0xFF22C55E),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              const Icon(Icons.timer_outlined, color: Color(0xFFFBBF24), size: 18),
+                              const SizedBox(width: 8),
+                              Text(
+                                'TV Timer: $timerLabel',
+                                style: const TextStyle(
+                                  color: Color(0xFFFBBF24),
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (_timerRemainingSec > 0) ...[
+                            const SizedBox(height: 8),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: LinearProgressIndicator(
+                                value: progress,
+                                minHeight: 8,
+                                backgroundColor: const Color(0xFF0F172A),
+                                valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFFFBBF24)),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 8,
+                            children: [
+                              _MetricPill(label: 'AI Score', value: '$_safetyScore/100'),
+                              _MetricPill(label: 'Eye Strain', value: _eyeStrainRisk),
+                              _MetricPill(
+                                label: 'Audio',
+                                value: _audioActive ? 'ON' : 'OFF',
+                                highlight: _audioActive ? const Color(0xFF4ADE80) : null,
+                              ),
+                              _MetricPill(
+                                label: 'Touch/Mouse',
+                                value: _remoteControlReady ? 'READY' : 'OFF',
+                                highlight: _remoteControlReady ? const Color(0xFF4ADE80) : null,
+                              ),
+                              _MetricPill(label: 'Brightness', value: '$_brightnessPct%'),
+                              _MetricPill(label: 'Blue Light', value: '$_blueLightPct%'),
+                              _MetricPill(label: 'Watched', value: '${_watchedSeconds ~/ 60}m'),
+                              if (_bedtimeAlert)
+                                const _MetricPill(
+                                  label: 'Bedtime',
+                                  value: 'ALERT',
+                                  highlight: Color(0xFFF87171),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            _aiSummary,
+                            style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      children: [
                         ElevatedButton.icon(
-                          onPressed: _enableScreenCast,
-                          icon: const Icon(Icons.screen_share),
-                          label: const Text('Enable Screen Cast'),
+                          onPressed: _running ? null : () => _startGuard(requestCast: true),
+                          icon: const Icon(Icons.cast_connected),
+                          label: const Text('Start TV Guard & Cast'),
                           style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF16A34A),
+                            backgroundColor: const Color(0xFF0284C7),
                             padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
                           ),
                         ),
-                      ElevatedButton.icon(
-                        onPressed: _running ? _stopGuard : null,
-                        icon: const Icon(Icons.stop_circle_outlined),
-                        label: const Text('Stop TV Guard'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFFDC2626),
-                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                        ),
-                      ),
-                      ElevatedButton.icon(
-                        onPressed: () => _castChannel.invokeMethod('requestBatteryUnrestricted'),
-                        icon: const Icon(Icons.battery_saver),
-                        label: const Text('Always-On Background'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF334155),
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                        ),
-                      ),
-                      if (_running)
+                        if (_running && !_casting)
+                          ElevatedButton.icon(
+                            onPressed: _enableScreenCast,
+                            icon: const Icon(Icons.screen_share),
+                            label: const Text('Enable Screen Cast'),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF16A34A),
+                              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                            ),
+                          ),
                         ElevatedButton.icon(
-                          onPressed: () => _castChannel.invokeMethod('refreshPortForward'),
-                          icon: const Icon(Icons.public),
-                          label: const Text('Refresh Port-Forward'),
+                          onPressed: _running ? _stopGuard : null,
+                          icon: const Icon(Icons.stop_circle_outlined),
+                          label: const Text('Stop TV Guard'),
                           style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF0F766E),
+                            backgroundColor: const Color(0xFFDC2626),
+                            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                          ),
+                        ),
+                        ElevatedButton.icon(
+                          onPressed: () => _castChannel.invokeMethod('openAccessibilitySettings'),
+                          icon: const Icon(Icons.mouse),
+                          label: Text(
+                            _remoteControlReady ? 'Touch/Mouse Enabled' : 'Enable Touch/Mouse',
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: _remoteControlReady
+                                ? const Color(0xFF15803D)
+                                : const Color(0xFF7C3AED),
                             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
                           ),
                         ),
-                    ],
-                  ),
-                  if (_running) ...[
-                    const SizedBox(height: 16),
-                    const Text(
-                      'Quick TV Timer (Local)',
-                      style: TextStyle(fontSize: 14, color: Color(0xFF94A3B8)),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        OutlinedButton(
-                          onPressed: () => _sendLocalCommand('timer', minutes: 15),
-                          child: const Text('15m'),
+                        ElevatedButton.icon(
+                          onPressed: () =>
+                              _castChannel.invokeMethod('requestBatteryUnrestricted'),
+                          icon: const Icon(Icons.battery_saver),
+                          label: const Text('Always-On Background'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF334155),
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                          ),
                         ),
-                        OutlinedButton(
-                          onPressed: () => _sendLocalCommand('timer', minutes: 30),
-                          child: const Text('30m'),
-                        ),
-                        OutlinedButton(
-                          onPressed: () => _sendLocalCommand('timer', minutes: 45),
-                          child: const Text('45m'),
-                        ),
-                        OutlinedButton(
-                          onPressed: () => _sendLocalCommand('cancel_timer'),
-                          child: const Text('Clear Timer'),
-                        ),
+                        if (_running)
+                          ElevatedButton.icon(
+                            onPressed: () => _castChannel.invokeMethod('refreshPortForward'),
+                            icon: const Icon(Icons.public),
+                            label: const Text('Refresh Port-Forward'),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF0F766E),
+                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                            ),
+                          ),
                       ],
+                    ),
+                    if (_running) ...[
+                      const SizedBox(height: 16),
+                      const Text(
+                        'Quick TV Timer (Local)',
+                        style: TextStyle(fontSize: 14, color: Color(0xFF94A3B8)),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton(
+                            onPressed: () => _sendLocalCommand('timer', minutes: 15),
+                            child: const Text('15m'),
+                          ),
+                          OutlinedButton(
+                            onPressed: () => _sendLocalCommand('timer', minutes: 30),
+                            child: const Text('30m'),
+                          ),
+                          OutlinedButton(
+                            onPressed: () => _sendLocalCommand('timer', minutes: 45),
+                            child: const Text('45m'),
+                          ),
+                          OutlinedButton(
+                            onPressed: () => _sendLocalCommand('cancel_timer'),
+                            child: const Text('Clear Timer'),
+                          ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 18),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0F172A),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFF334155)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.message_outlined, color: Color(0xFFFDE68A)),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              'Parent Message: $_parentMessage',
+                              style: const TextStyle(color: Color(0xFFFDE68A), fontSize: 15),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
-                  const SizedBox(height: 18),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0F172A),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0xFF334155)),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.message_outlined, color: Color(0xFFFDE68A)),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            'Parent Message: $_parentMessage',
-                            style: const TextStyle(color: Color(0xFFFDE68A), fontSize: 15),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
+                ),
               ),
-            ),
-            if (_locked)
-              Positioned.fill(
-                child: Container(
-                  color: const Color(0xF5450A0A),
-                  padding: const EdgeInsets.all(32),
-                  child: Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.lock_clock, size: 72, color: Color(0xFFFCA5A5)),
-                        const SizedBox(height: 16),
-                        const Text(
-                          'TV TIME IS UP!',
-                          style: TextStyle(
-                            fontSize: 32,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white,
-                          ),
+              if (_locked)
+                Positioned.fill(
+                  child: AbsorbPointer(
+                    absorbing: true,
+                    child: Container(
+                      color: const Color(0xFA450A0A),
+                      padding: const EdgeInsets.all(32),
+                      child: Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.lock_clock, size: 80, color: Color(0xFFFCA5A5)),
+                            const SizedBox(height: 18),
+                            const Text(
+                              'TV LOCKED',
+                              style: TextStyle(
+                                fontSize: 36,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              _parentMessage,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 20, color: Color(0xFFFDE68A)),
+                            ),
+                            const SizedBox(height: 20),
+                            const Text(
+                              'TV remote controls are disabled.\nOnly the Parent Phone app can unlock this TV.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(fontSize: 14, color: Color(0xFFFECACA)),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 12),
-                        Text(
-                          _parentMessage,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(fontSize: 18, color: Color(0xFFFDE68A)),
-                        ),
-                        const SizedBox(height: 24),
-                        ElevatedButton.icon(
-                          onPressed: _showParentUnlockDialog,
-                          icon: const Icon(Icons.lock_open),
-                          label: const Text('Parent Unlock (Enter PIN)'),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF0284C7),
-                            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );

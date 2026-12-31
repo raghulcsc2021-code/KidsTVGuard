@@ -1,5 +1,6 @@
 package com.kidstvguard.flutter.tv_client
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -16,6 +18,10 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -43,7 +49,6 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlin.random.Random
 
 class TvScreenCastService : Service() {
 
@@ -56,7 +61,6 @@ class TvScreenCastService : Service() {
 
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
-        const val EXTRA_PAIRING_CODE = "pairing_code"
         const val EXTRA_CMD_ACTION = "cmd_action"
         const val EXTRA_CMD_MINUTES = "cmd_minutes"
         const val EXTRA_CMD_TEXT = "cmd_text"
@@ -67,13 +71,18 @@ class TvScreenCastService : Service() {
 
         const val STREAM_PORT = 8080
         const val DISCOVERY_PORT = 45678
+        const val AUDIO_SAMPLE_RATE = 16000
         private const val NOTIF_ID = 101
+        private const val ALERT_NOTIF_ID = 102
         private const val CHANNEL_ID = "kidstvguard_tv_cast"
-        private const val PREFS_NAME = "kidstvguard_prefs"
-        private const val KEY_PAIRING_CODE = "pairing_code"
+        private const val ALERT_CHANNEL_ID = "kidstvguard_alerts"
 
         @Volatile
         var isServiceRunning: Boolean = false
+            private set
+
+        @Volatile
+        var isLockedNow: Boolean = false
             private set
 
         @Volatile
@@ -83,13 +92,20 @@ class TvScreenCastService : Service() {
 
     private val running = AtomicBoolean(false)
     private val casting = AtomicBoolean(false)
+    private val audioActive = AtomicBoolean(false)
+
     private val latestJpeg = AtomicReference<ByteArray?>(null)
     private val frameSeq = AtomicLong(0L)
     private val frameLock = Object()
 
+    private val latestAudioChunk = AtomicReference<ByteArray?>(null)
+    private val audioSeq = AtomicLong(0L)
+    private val audioLock = Object()
+
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var audioRecord: AudioRecord? = null
     private var serverSocket: ServerSocket? = null
     private var discoverySocket: DatagramSocket? = null
 
@@ -101,7 +117,6 @@ class TvScreenCastService : Service() {
     @Volatile private var isLocked: Boolean = false
     @Volatile private var watchedSeconds: Int = 0
     @Volatile private var lastParentMessage: String = "Messages from parent phone will appear here."
-    @Volatile private var pairingCode: String = "000000"
     @Volatile private var qualityLevel: String = "medium"
     @Volatile private var bedtimeStartHour: Int = 21
     @Volatile private var bedtimeEndHour: Int = 6
@@ -123,23 +138,8 @@ class TvScreenCastService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedCode = prefs.getString(KEY_PAIRING_CODE, null)
-        if (savedCode != null && savedCode.length == 6) {
-            pairingCode = savedCode
-        } else if (pairingCode == "000000") {
-            pairingCode = (100000 + Random.nextInt(899999)).toString()
-            prefs.edit().putString(KEY_PAIRING_CODE, pairingCode).apply()
-        }
-
         when (intent?.action) {
             ACTION_START, null -> {
-                intent?.getStringExtra(EXTRA_PAIRING_CODE)?.let {
-                    if (it.length == 6) {
-                        pairingCode = it
-                        prefs.edit().putString(KEY_PAIRING_CODE, it).apply()
-                    }
-                }
                 val code = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                     ?: Activity.RESULT_CANCELED
                 @Suppress("DEPRECATION")
@@ -153,6 +153,7 @@ class TvScreenCastService : Service() {
                     watchedSeconds = 0
                     rapidSceneChanges = 0
                     isLocked = false
+                    isLockedNow = false
                     startHttpServer()
                     startDiscoveryServer()
                     startTickerLoop()
@@ -183,7 +184,7 @@ class TvScreenCastService : Service() {
                 val cmd = intent.getStringExtra(EXTRA_CMD_ACTION) ?: ""
                 val mins = intent.getIntExtra(EXTRA_CMD_MINUTES, 15)
                 val text = intent.getStringExtra(EXTRA_CMD_TEXT) ?: ""
-                applyCommand(cmd, mins, text, null, null, null, null)
+                applyCommand(cmd, mins, text, emptyMap())
             }
 
             ACTION_STOP -> {
@@ -238,6 +239,13 @@ class TvScreenCastService : Service() {
                 NotificationManager.IMPORTANCE_LOW
             )
             manager?.createNotificationChannel(channel)
+
+            val alertChannel = NotificationChannel(
+                ALERT_CHANNEL_ID,
+                "Parent Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            manager?.createNotificationChannel(alertChannel)
         }
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
@@ -252,9 +260,9 @@ class TvScreenCastService : Service() {
 
         val remaining = remainingSeconds()
         val contentText = when {
-            isLocked -> "TV LOCKED • Parent control active"
+            isLocked -> "TV LOCKED • Unlock only from Parent Phone"
             remaining > 0 -> "Timer: ${remaining / 60}m ${remaining % 60}s • Port $STREAM_PORT"
-            casting.get() -> "Live Screen Cast active on port $STREAM_PORT"
+            casting.get() -> "Live Screen & Audio Cast active on port $STREAM_PORT"
             else -> "Background TV Guard ready on port $STREAM_PORT"
         }
 
@@ -282,6 +290,26 @@ class TvScreenCastService : Service() {
             startForeground(NOTIF_ID, notification, fgsType)
         } else {
             startForeground(NOTIF_ID, notification)
+        }
+    }
+
+    private fun showParentAlertNotification(message: String) {
+        try {
+            val manager = getSystemService(NotificationManager::class.java) ?: return
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, ALERT_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this).setPriority(Notification.PRIORITY_HIGH)
+            }
+            val notif = builder
+                .setContentTitle("Message from Parent")
+                .setContentText(message)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setAutoCancel(true)
+                .build()
+            manager.notify(ALERT_NOTIF_ID, notif)
+        } catch (_: Exception) {
         }
     }
 
@@ -320,6 +348,7 @@ class TvScreenCastService : Service() {
             )
 
             casting.set(true)
+            startAudioCapture(projection)
 
             imageReader?.setOnImageAvailableListener({ reader ->
                 val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -385,8 +414,85 @@ class TvScreenCastService : Service() {
         }
     }
 
+    private fun startAudioCapture(projection: MediaProjection) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            audioActive.set(false)
+            return
+        }
+        try {
+            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build()
+
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(AUDIO_SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                AUDIO_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(2048)
+
+            val recorder = AudioRecord.Builder()
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(minBuf * 2)
+                .setAudioPlaybackCaptureConfig(config)
+                .build()
+
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                audioActive.set(false)
+                return
+            }
+
+            audioRecord = recorder
+            recorder.startRecording()
+            audioActive.set(true)
+
+            executor.execute {
+                val buf = ByteArray(1024)
+                while (running.get() && audioActive.get()) {
+                    try {
+                        val read = recorder.read(buf, 0, buf.size)
+                        if (read > 0) {
+                            val copy = buf.copyOf(read)
+                            latestAudioChunk.set(copy)
+                            audioSeq.incrementAndGet()
+                            synchronized(audioLock) {
+                                audioLock.notifyAll()
+                            }
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            audioActive.set(false)
+        }
+    }
+
     private fun stopProjectionOnly() {
         casting.set(false)
+        audioActive.set(false)
+        synchronized(audioLock) {
+            audioLock.notifyAll()
+        }
+        try {
+            audioRecord?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            audioRecord?.release()
+        } catch (_: Exception) {
+        }
+        audioRecord = null
         try {
             virtualDisplay?.release()
         } catch (_: Exception) {
@@ -500,7 +606,11 @@ class TvScreenCastService : Service() {
                 if (timerEndMs > 0L && System.currentTimeMillis() >= timerEndMs) {
                     timerEndMs = 0L
                     isLocked = true
-                    lastParentMessage = "Time's up! Please turn off the TV and take a break."
+                    isLockedNow = true
+                    lastParentMessage = "Time's up! TV is locked until parent unlocks it."
+                    bringLockScreenToFront(requestCast = false)
+                } else if (isLocked && watchedSeconds % 2 == 0) {
+                    // Keep lock screen in front so TV remote cannot escape it
                     bringLockScreenToFront(requestCast = false)
                 }
                 recomputeAiMetrics()
@@ -561,7 +671,6 @@ class TvScreenCastService : Service() {
                             put("app", "KidsTVGuard")
                             put("port", STREAM_PORT)
                             put("deviceName", Build.MODEL ?: "Android TV")
-                            put("pairingCode", pairingCode)
                             put("casting", casting.get())
                             put("locked", isLocked)
                         }.toString().toByteArray(Charsets.UTF_8)
@@ -597,10 +706,47 @@ class TvScreenCastService : Service() {
 
             when (path) {
                 "/stream" -> serveMjpeg(out)
+                "/audio" -> servePcmAudio(out)
                 "/frame", "/snapshot.jpg" -> serveSnapshot(out)
                 "/status" -> serveStatus(out)
                 "/command" -> handleHttpCommand(fullPath, out)
                 else -> serveOk(out, "KidsTVGuard Flutter TV Client Running")
+            }
+        }
+    }
+
+    private fun servePcmAudio(out: OutputStream) {
+        val header = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                "Cache-Control: no-cache, no-store\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray()
+        out.write(header)
+        out.flush()
+
+        var lastSeq = -1L
+        while (running.get()) {
+            try {
+                if (audioActive.get()) {
+                    synchronized(audioLock) {
+                        if (audioSeq.get() == lastSeq) {
+                            audioLock.wait(250L)
+                        }
+                    }
+                    val seq = audioSeq.get()
+                    val chunk = latestAudioChunk.get()
+                    if (chunk != null && seq != lastSeq) {
+                        lastSeq = seq
+                        out.write(chunk)
+                        out.flush()
+                    }
+                } else {
+                    Thread.sleep(300L)
+                }
+            } catch (_: Exception) {
+                break
             }
         }
     }
@@ -627,11 +773,11 @@ class TvScreenCastService : Service() {
         if (isLocked) {
             canvas.drawColor(Color.parseColor("#450A0A"))
             titlePaint.color = Color.parseColor("#FCA5A5")
-            canvas.drawText("TV LOCKED BY PARENT / TIMER", w / 2f, h / 2f - 10f, titlePaint)
+            canvas.drawText("TV LOCKED BY PARENT", w / 2f, h / 2f - 10f, titlePaint)
             canvas.drawText(lastParentMessage.take(48), w / 2f, h / 2f + 26f, subPaint)
         } else {
             canvas.drawText("KidsTVGuard Background Service Active", w / 2f, h / 2f - 18f, titlePaint)
-            canvas.drawText("Tap 'Request Screen Cast on TV' from Phone", w / 2f, h / 2f + 18f, subPaint)
+            canvas.drawText("Tap 'Request TV Cast' from Phone to mirror", w / 2f, h / 2f + 18f, subPaint)
         }
 
         val out = ByteArrayOutputStream()
@@ -711,6 +857,10 @@ class TvScreenCastService : Service() {
         return JSONObject().apply {
             put("streaming", running.get())
             put("casting", casting.get())
+            put("audioActive", audioActive.get())
+            put("remoteControlReady", TvRemoteAccessibilityService.instance != null)
+            put("cursorX", TvRemoteAccessibilityService.cursorX.toDouble())
+            put("cursorY", TvRemoteAccessibilityService.cursorY.toDouble())
             put("locked", isLocked)
             put("timerRemainingSec", remainingSeconds())
             put("timerTotalSec", timerTotalSec)
@@ -724,7 +874,6 @@ class TvScreenCastService : Service() {
             put("summary", buildSummary())
             put("message", lastParentMessage)
             put("deviceName", Build.MODEL ?: "Android TV")
-            put("pairingCode", pairingCode)
             put("quality", qualityLevel)
             put("bedtimeStartHour", bedtimeStartHour)
             put("bedtimeEndHour", bedtimeEndHour)
@@ -752,12 +901,8 @@ class TvScreenCastService : Service() {
         val action = params["action"] ?: ""
         val minutes = params["minutes"]?.toIntOrNull() ?: 15
         val text = params["text"]
-        val quality = params["level"]
-        val bStart = params["bedtimeStart"]?.toIntOrNull()
-        val bEnd = params["bedtimeEnd"]?.toIntOrNull()
-        val dLimit = params["dailyLimit"]?.toIntOrNull()
 
-        val ok = applyCommand(action, minutes, text, quality, bStart, bEnd, dLimit)
+        val ok = applyCommand(action, minutes, text, params)
         serveJson(
             out,
             JSONObject().apply {
@@ -765,6 +910,8 @@ class TvScreenCastService : Service() {
                 put("action", action)
                 put("timerRemainingSec", remainingSeconds())
                 put("locked", isLocked)
+                put("cursorX", TvRemoteAccessibilityService.cursorX.toDouble())
+                put("cursorY", TvRemoteAccessibilityService.cursorY.toDouble())
             }.toString()
         )
     }
@@ -773,21 +920,21 @@ class TvScreenCastService : Service() {
         action: String,
         minutes: Int,
         text: String?,
-        quality: String?,
-        bStart: Int?,
-        bEnd: Int?,
-        dLimit: Int?
+        params: Map<String, String>
     ): Boolean {
         var handled = true
+        val remote = TvRemoteAccessibilityService.instance
         when (action) {
             "stop" -> {
                 isLocked = true
-                lastParentMessage = "TV streaming stopped by parent."
+                isLockedNow = true
+                lastParentMessage = "TV locked by parent. Only parent can unlock from phone."
                 bringLockScreenToFront(requestCast = false)
             }
             "start" -> {
                 isLocked = false
-                lastParentMessage = "TV viewing unlocked by parent."
+                isLockedNow = false
+                lastParentMessage = "TV unlocked by parent."
             }
             "request_cast" -> {
                 if (!casting.get()) {
@@ -799,6 +946,7 @@ class TvScreenCastService : Service() {
                 timerTotalSec = clamped * 60
                 timerEndMs = System.currentTimeMillis() + clamped * 60_000L
                 isLocked = false
+                isLockedNow = false
                 lastParentMessage = "Parent set a $clamped-minute TV timer."
             }
             "add_time" -> {
@@ -807,6 +955,7 @@ class TvScreenCastService : Service() {
                 timerEndMs = base + addMins * 60_000L
                 timerTotalSec += addMins * 60
                 isLocked = false
+                isLockedNow = false
                 lastParentMessage = "Parent added +$addMins minutes."
             }
             "cancel_timer" -> {
@@ -815,18 +964,53 @@ class TvScreenCastService : Service() {
                 lastParentMessage = "TV timer cleared by parent."
             }
             "message" -> {
-                lastParentMessage = if (!text.isNullOrBlank()) text else "Time for a short break!"
+                val msg = if (!text.isNullOrBlank()) text else "Time for a short break!"
+                lastParentMessage = msg
+                showParentAlertNotification(msg)
             }
             "quality" -> {
+                val quality = params["level"]
                 if (quality == "low" || quality == "medium" || quality == "high") {
                     qualityLevel = quality
                 }
             }
             "settings" -> {
+                val bStart = params["bedtimeStart"]?.toIntOrNull()
+                val bEnd = params["bedtimeEnd"]?.toIntOrNull()
+                val dLimit = params["dailyLimit"]?.toIntOrNull()
                 if (bStart != null && bStart in 0..23) bedtimeStartHour = bStart
                 if (bEnd != null && bEnd in 0..23) bedtimeEndHour = bEnd
                 if (dLimit != null && dLimit in 15..600) dailyLimitMin = dLimit
                 recomputeAiMetrics()
+            }
+            "touch" -> {
+                val x = params["x"]?.toFloatOrNull() ?: 0.5f
+                val y = params["y"]?.toFloatOrNull() ?: 0.5f
+                handled = remote?.performTapNorm(x, y) ?: false
+            }
+            "swipe" -> {
+                val x1 = params["x1"]?.toFloatOrNull() ?: 0.5f
+                val y1 = params["y1"]?.toFloatOrNull() ?: 0.7f
+                val x2 = params["x2"]?.toFloatOrNull() ?: 0.5f
+                val y2 = params["y2"]?.toFloatOrNull() ?: 0.3f
+                handled = remote?.performSwipeNorm(x1, y1, x2, y2) ?: false
+            }
+            "mouse_move" -> {
+                val dx = params["dx"]?.toFloatOrNull() ?: 0f
+                val dy = params["dy"]?.toFloatOrNull() ?: 0f
+                if (remote != null) {
+                    remote.moveCursor(dx, dy)
+                    handled = true
+                } else {
+                    handled = false
+                }
+            }
+            "mouse_click" -> {
+                handled = remote?.clickAtCursor() ?: false
+            }
+            "key" -> {
+                val code = params["code"] ?: ""
+                handled = remote?.performRemoteKey(code) ?: false
             }
             "refresh_port_forward" -> {
                 refreshPortForwardAsync()
@@ -882,8 +1066,12 @@ class TvScreenCastService : Service() {
     private fun stopEverything() {
         running.set(false)
         isServiceRunning = false
+        isLockedNow = false
         synchronized(frameLock) {
             frameLock.notifyAll()
+        }
+        synchronized(audioLock) {
+            audioLock.notifyAll()
         }
         try {
             serverSocket?.close()
