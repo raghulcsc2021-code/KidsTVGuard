@@ -62,8 +62,8 @@ class TvRemoteAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val now = System.currentTimeMillis()
         if (now < autoAcceptProjectionUntilMs) {
-            val root = rootInActiveWindow ?: return
-            val pkg = root.packageName?.toString() ?: ""
+            val root = rootInActiveWindow ?: event?.source ?: return
+            val pkg = root.packageName?.toString() ?: event?.packageName?.toString() ?: ""
             if (pkg.contains("systemui") || pkg.contains("packageinstaller") || pkg == "android") {
                 if (findAndClickButton(root, listOf("start now", "allow", "cast", "accept", "start"))) {
                     autoAcceptProjectionUntilMs = 0L
@@ -72,11 +72,24 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             }
         }
         if (now < autoConfirmPowerOffUntilMs) {
-            val root = rootInActiveWindow ?: return
+            val root = rootInActiveWindow ?: event?.source ?: return
             if (findAndClickButton(root, listOf("power off", "shut down", "turn off"))) {
                 autoConfirmPowerOffUntilMs = 0L
             }
         }
+    }
+
+    private fun performClickUpTree(start: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = start
+        var depth = 0
+        while (current != null && depth < 4) {
+            if (current.isClickable && current.isEnabled) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            current = current.parent
+            depth++
+        }
+        return false
     }
 
     private fun findAndClickButton(root: AccessibilityNodeInfo, keywords: List<String>): Boolean {
@@ -90,20 +103,20 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
             val resId = node.viewIdResourceName?.lowercase() ?: ""
 
-            if (node.isClickable && node.isEnabled) {
-                if (keywords.any { kw -> text == kw || desc == kw || text.contains(kw) }) {
-                    return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (keywords.any { kw -> text == kw || desc == kw || (text.isNotEmpty() && text.contains(kw)) }) {
+                if (performClickUpTree(node)) {
+                    return true
                 }
-                if (resId == "android:id/button1" || resId.endsWith(":id/button1")) {
-                    button1Node = node
-                }
+            }
+            if (resId == "android:id/button1" || resId.endsWith(":id/button1")) {
+                button1Node = node
             }
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { queue.add(it) }
             }
         }
         if (button1Node != null) {
-            return button1Node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            return performClickUpTree(button1Node)
         }
         return false
     }

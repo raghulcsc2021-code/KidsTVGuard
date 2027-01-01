@@ -48,6 +48,7 @@ import java.security.MessageDigest
 import java.util.Calendar
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -97,6 +98,7 @@ class TvScreenCastService : Service() {
     private val running = AtomicBoolean(false)
     private val casting = AtomicBoolean(false)
     private val audioActive = AtomicBoolean(false)
+    private val activeViewers = AtomicInteger(0)
 
     private val latestJpeg = AtomicReference<ByteArray?>(null)
     private val frameSeq = AtomicLong(0L)
@@ -491,6 +493,12 @@ class TvScreenCastService : Service() {
                     }
                     lastFrameCaptureMs = now
 
+                    val hasViewers = activeViewers.get() > 0 || relayConnected
+                    frameCounter++
+                    if (!hasViewers && frameCounter % 30 != 0) {
+                        return@setOnImageAvailableListener
+                    }
+
                     val plane = image.planes[0]
                     val buffer = plane.buffer
                     buffer.rewind()
@@ -539,7 +547,6 @@ class TvScreenCastService : Service() {
                             executor.execute { mqttRelay?.publishFrame(jpegBytes) }
                         }
 
-                        frameCounter++
                         if (frameCounter % 15 == 0) {
                             analyzeBitmap(bitmap)
                         }
@@ -1020,28 +1027,33 @@ class TvScreenCastService : Service() {
 
         var lastSentSeq = -1L
         var lastSentTimeMs = 0L
-        while (running.get()) {
-            try {
-                if (casting.get()) {
-                    synchronized(frameLock) {
-                        if (frameSeq.get() == lastSentSeq) {
-                            frameLock.wait(250L)
+        activeViewers.incrementAndGet()
+        try {
+            while (running.get()) {
+                try {
+                    if (casting.get()) {
+                        synchronized(frameLock) {
+                            if (frameSeq.get() == lastSentSeq) {
+                                frameLock.wait(250L)
+                            }
                         }
+                        val now = System.currentTimeMillis()
+                        val currentSeq = frameSeq.get()
+                        val jpeg = latestJpeg.get()
+                        if (jpeg != null && (currentSeq != lastSentSeq || now - lastSentTimeMs >= 900L)) {
+                            lastSentSeq = currentSeq
+                            lastSentTimeMs = now
+                            writeMjpegFrame(out, jpeg)
+                        }
+                    } else {
+                        Thread.sleep(300L)
                     }
-                    val now = System.currentTimeMillis()
-                    val currentSeq = frameSeq.get()
-                    val jpeg = latestJpeg.get()
-                    if (jpeg != null && (currentSeq != lastSentSeq || now - lastSentTimeMs >= 900L)) {
-                        lastSentSeq = currentSeq
-                        lastSentTimeMs = now
-                        writeMjpegFrame(out, jpeg)
-                    }
-                } else {
-                    Thread.sleep(300L)
+                } catch (_: Exception) {
+                    break
                 }
-            } catch (_: Exception) {
-                break
             }
+        } finally {
+            activeViewers.decrementAndGet().coerceAtLeast(0)
         }
     }
 

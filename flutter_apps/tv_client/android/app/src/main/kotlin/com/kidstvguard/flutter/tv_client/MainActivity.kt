@@ -272,9 +272,9 @@ class MainActivity : FlutterActivity() {
     private fun launchMediaProjectionIntentNow() {
         try {
             val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
-            if (prefs.getBoolean("persistent_cast", true) && TvRemoteAccessibilityService.instance != null) {
+            if (prefs.getBoolean("persistent_cast", true)) {
                 TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
-                    System.currentTimeMillis() + 8000L
+                    System.currentTimeMillis() + 15_000L
             }
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             @Suppress("DEPRECATION")
@@ -324,6 +324,7 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_MEDIA_PROJECTION) {
+            TvRemoteAccessibilityService.autoAcceptProjectionUntilMs = 0L
             val res = pendingStartResult
             pendingStartResult = null
             if (resultCode == Activity.RESULT_OK && data != null) {
