@@ -141,6 +141,8 @@ class TvScreenCastService : Service() {
     @Volatile private var audioError: String = ""
     @Volatile private var persistentCast: Boolean = true
     private var mqttRelay: MqttRelayClient? = null
+    private var webRtcStreamer: WebRtcStreamer? = null
+    @Volatile private var webRtcConnected: Boolean = false
     private var lastRelayFrameMs: Long = 0L
     private var lastRelayStatusMs: Long = 0L
 
@@ -282,6 +284,17 @@ class TvScreenCastService : Service() {
             prefs.edit().putString("room_code", code).apply()
         }
         roomCode = code
+        webRtcStreamer?.dispose()
+        webRtcStreamer = WebRtcStreamer(
+            context = this,
+            sendSignal = { subtopic, json ->
+                mqttRelay?.publishWebRtcSignal(subtopic, json)
+            },
+            onConnectionStateChanged = { ok ->
+                webRtcConnected = ok
+                publishStatus()
+            }
+        )
         mqttRelay?.stop()
         mqttRelay = MqttRelayClient(
             roomCode = code,
@@ -301,6 +314,11 @@ class TvScreenCastService : Service() {
                 relayConnected = ok
                 relayStatus = msg
                 publishStatus()
+            },
+            onWebRtcSignal = { kind, msg ->
+                executor.execute {
+                    webRtcStreamer?.handleSignal(kind, msg)
+                }
             }
         ).also { it.start() }
     }
@@ -493,7 +511,7 @@ class TvScreenCastService : Service() {
                     }
                     lastFrameCaptureMs = now
 
-                    val hasViewers = activeViewers.get() > 0 || relayConnected
+                    val hasViewers = activeViewers.get() > 0 || relayConnected || webRtcConnected
                     frameCounter++
                     if (!hasViewers && frameCounter % 30 != 0) {
                         return@setOnImageAvailableListener
@@ -529,22 +547,28 @@ class TvScreenCastService : Service() {
                             }
                         }
 
-                        val jpegQuality = when (qualityLevel) {
-                            "low" -> 42
-                            "high" -> 70
-                            else -> 55
+                        if (webRtcConnected) {
+                            webRtcStreamer?.pushBitmap(bitmap)
                         }
-                        val out = ByteArrayOutputStream(32 * 1024)
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
-                        val jpegBytes = out.toByteArray()
-                        latestJpeg.set(jpegBytes)
-                        frameSeq.incrementAndGet()
-                        synchronized(frameLock) {
-                            frameLock.notifyAll()
-                        }
-                        if (relayConnected && now - lastRelayFrameMs >= 200L) {
-                            lastRelayFrameMs = now
-                            executor.execute { mqttRelay?.publishFrame(jpegBytes) }
+
+                        if (!webRtcConnected || activeViewers.get() > 0) {
+                            val jpegQuality = when (qualityLevel) {
+                                "low" -> 42
+                                "high" -> 70
+                                else -> 55
+                            }
+                            val out = ByteArrayOutputStream(32 * 1024)
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+                            val jpegBytes = out.toByteArray()
+                            latestJpeg.set(jpegBytes)
+                            frameSeq.incrementAndGet()
+                            synchronized(frameLock) {
+                                frameLock.notifyAll()
+                            }
+                            if (!webRtcConnected && relayConnected && now - lastRelayFrameMs >= 200L) {
+                                lastRelayFrameMs = now
+                                executor.execute { mqttRelay?.publishFrame(jpegBytes) }
+                            }
                         }
 
                         if (frameCounter % 15 == 0) {
@@ -1123,6 +1147,7 @@ class TvScreenCastService : Service() {
             put("portForwardStatus", portForwardStatus)
             put("roomCode", roomCode)
             put("relayConnected", relayConnected)
+            put("webrtcConnected", webRtcConnected)
             put("relayStatus", relayStatus)
             put("castError", castError)
         }.toString()
@@ -1345,6 +1370,9 @@ class TvScreenCastService : Service() {
         running.set(false)
         isServiceRunning = false
         isLockedNow = false
+        webRtcStreamer?.dispose()
+        webRtcStreamer = null
+        webRtcConnected = false
         mqttRelay?.stop()
         mqttRelay = null
         synchronized(frameLock) {

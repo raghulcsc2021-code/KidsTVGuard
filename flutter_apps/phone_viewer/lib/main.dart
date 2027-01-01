@@ -5,8 +5,10 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'mqtt_relay.dart';
+import 'webrtc_viewer.dart';
 
 void main() {
   runApp(const KidsTvGuardPhoneApp());
@@ -221,6 +223,8 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   WebSocket? _videoWs;
   StreamSubscription<dynamic>? _videoWsSub;
   PhoneMqttRelay? _mqttRelay;
+  WebRtcViewer? _webRtcViewer;
+  bool _webRtcConnected = false;
 
   bool _streamActive = false;
   bool _useRelayMode = false;
@@ -483,6 +487,19 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
         });
       });
 
+      _webRtcViewer?.dispose();
+      _webRtcViewer = WebRtcViewer(
+        sendSignal: (subtopic, jsonPayload) {
+          _mqttRelay?.sendWebRtcSignal(subtopic, jsonPayload);
+        },
+        onStateChanged: (live) {
+          if (mounted) {
+            setState(() => _webRtcConnected = live);
+          }
+        },
+      );
+      _webRtcViewer!.initialize();
+
       _mqttRelay = PhoneMqttRelay(
         roomCode: code,
         onFrame: (jpeg) {
@@ -498,6 +515,12 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
         },
         onStateChanged: (ok, _) {
           if (mounted) setState(() => _reachabilityOk = ok);
+          if (ok) {
+            _webRtcViewer?.requestStream();
+          }
+        },
+        onWebRtcSignal: (kind, jsonPayload) {
+          _webRtcViewer?.handleSignal(kind, jsonPayload);
         },
       )..start();
       return;
@@ -552,6 +575,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
     _pollTimer?.cancel();
     _countdownTimer?.cancel();
     _fpsTimer?.cancel();
+    _webRtcViewer?.dispose();
+    _webRtcViewer = null;
+    _webRtcConnected = false;
     _mqttRelay?.stop();
     _mqttRelay = null;
     _stopVideoStream();
@@ -1062,23 +1088,28 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                       child: LayoutBuilder(
                         builder: (context, constraints) => GestureDetector(
                           onTapDown: (d) => _sendTapOnVideo(d, constraints),
-                          child: ValueListenableBuilder<Uint8List?>(
-                            valueListenable: _frameNotifier,
-                            builder: (_, bytes, _) {
-                              if (bytes == null) {
-                                return const Center(
-                                  child: Text('Waiting for live TV frames...'),
-                                );
-                              }
-                              return Image.memory(
-                                bytes,
-                                gaplessPlayback: true,
-                                fit: BoxFit.contain,
-                                width: double.infinity,
-                                height: double.infinity,
-                              );
-                            },
-                          ),
+                          child: _webRtcConnected && _webRtcViewer != null
+                              ? RTCVideoView(
+                                  _webRtcViewer!.renderer,
+                                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                                )
+                              : ValueListenableBuilder<Uint8List?>(
+                                  valueListenable: _frameNotifier,
+                                  builder: (_, bytes, _) {
+                                    if (bytes == null) {
+                                      return const Center(
+                                        child: Text('Waiting for live TV frames...'),
+                                      );
+                                    }
+                                    return Image.memory(
+                                      bytes,
+                                      gaplessPlayback: true,
+                                      fit: BoxFit.contain,
+                                      width: double.infinity,
+                                      height: double.infinity,
+                                    );
+                                  },
+                                ),
                         ),
                       ),
                     ),
@@ -1481,29 +1512,34 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                               child: Stack(
                                 fit: StackFit.expand,
                                 children: [
-                                  ValueListenableBuilder<Uint8List?>(
-                                    valueListenable: _frameNotifier,
-                                    builder: (_, bytes, _) {
-                                      if (bytes != null) {
-                                        return Image.memory(
-                                          bytes,
-                                          gaplessPlayback: true,
-                                          fit: BoxFit.contain,
-                                        );
-                                      }
-                                      return Center(
-                                        child: Text(
-                                          _connected
-                                              ? (_castingOnTv
-                                                  ? 'Loading live TV frames...'
-                                                  : 'TV connected — tap Start Cast on TV or Request below')
-                                              : 'Tap Connect Live to mirror TV',
-                                          textAlign: TextAlign.center,
-                                          style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
+                                  _webRtcConnected && _webRtcViewer != null
+                                      ? RTCVideoView(
+                                          _webRtcViewer!.renderer,
+                                          objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                                        )
+                                      : ValueListenableBuilder<Uint8List?>(
+                                          valueListenable: _frameNotifier,
+                                          builder: (_, bytes, _) {
+                                            if (bytes != null) {
+                                              return Image.memory(
+                                                bytes,
+                                                gaplessPlayback: true,
+                                                fit: BoxFit.contain,
+                                              );
+                                            }
+                                            return Center(
+                                              child: Text(
+                                                _connected
+                                                    ? (_castingOnTv
+                                                        ? 'Loading live TV frames...'
+                                                        : 'TV connected — tap Start Cast on TV or Request below')
+                                                    : 'Tap Connect Live to mirror TV',
+                                                textAlign: TextAlign.center,
+                                                style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
+                                              ),
+                                            );
+                                          },
                                         ),
-                                      );
-                                    },
-                                  ),
                                   if (_connected && !_castingOnTv)
                                     Positioned(
                                       bottom: 10,
