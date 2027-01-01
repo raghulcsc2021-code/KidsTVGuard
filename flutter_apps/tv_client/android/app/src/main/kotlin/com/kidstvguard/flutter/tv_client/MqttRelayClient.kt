@@ -11,8 +11,7 @@ import kotlin.random.Random
 class MqttRelayClient(
     private val roomCode: String,
     private val onCommand: (String) -> Unit,
-    private val onStateChanged: (Boolean, String) -> Unit,
-    private val onWebRtcSignal: ((String, String) -> Unit)? = null
+    private val onStateChanged: (Boolean, String) -> Unit
 ) {
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
@@ -76,16 +75,6 @@ class MqttRelayClient(
         publish("kidstvguard/$roomCode/frame", jpeg)
     }
 
-    fun publishAudio(pcm: ByteArray) {
-        if (!connected.get() || pcm.isEmpty()) return
-        publish("kidstvguard/$roomCode/audio", pcm)
-    }
-
-    fun publishWebRtcSignal(subtopic: String, json: String) {
-        if (!connected.get()) return
-        publish("kidstvguard/$roomCode/webrtc/$subtopic", json.toByteArray(Charsets.UTF_8))
-    }
-
     private fun connectAndLoop(host: String, port: Int) {
         onStateChanged(false, "Connecting relay ($host)...")
         val s = Socket()
@@ -109,11 +98,8 @@ class MqttRelayClient(
             throw IllegalStateException("MQTT CONNACK failed")
         }
 
-        // Subscribe to commands and WebRTC signaling
+        // Subscribe to commands
         sendPacket(buildSubscribePacket(1, "kidstvguard/$roomCode/cmd"))
-        sendPacket(buildSubscribePacket(2, "kidstvguard/$roomCode/webrtc/req"))
-        sendPacket(buildSubscribePacket(3, "kidstvguard/$roomCode/webrtc/answer"))
-        sendPacket(buildSubscribePacket(4, "kidstvguard/$roomCode/webrtc/ice/phone"))
         connected.set(true)
         onStateChanged(true, "Cloud Relay Active (Room: $roomCode)")
 
@@ -146,14 +132,8 @@ class MqttRelayClient(
                 val qos = (header ushr 1) and 0x03
                 if (qos > 0) pos += 2
                 if (pos <= payload.size) {
-                    val topic = String(payload, 2, topicLen, Charsets.UTF_8)
                     val msg = String(payload, pos, payload.size - pos, Charsets.UTF_8)
-                    when {
-                        topic.endsWith("/webrtc/req") -> onWebRtcSignal?.invoke("req", msg)
-                        topic.endsWith("/webrtc/answer") -> onWebRtcSignal?.invoke("answer", msg)
-                        topic.endsWith("/webrtc/ice/phone") -> onWebRtcSignal?.invoke("ice", msg)
-                        else -> onCommand(msg)
-                    }
+                    onCommand(msg)
                 }
             }
         }

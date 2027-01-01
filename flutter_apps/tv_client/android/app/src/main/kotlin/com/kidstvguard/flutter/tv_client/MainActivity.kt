@@ -34,6 +34,7 @@ class MainActivity : FlutterActivity() {
     private var pendingProjectionAfterPerm: Boolean = false
     private var projectionPromptInFlight: Boolean = false
     private var projectionPromptStartedAtMs: Long = 0L
+    private var shouldAutoMinimizeAfterCast: Boolean = false
     private var eventSink: EventChannel.EventSink? = null
     private var receiverRegistered = false
 
@@ -77,6 +78,9 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(TvScreenCastService.EXTRA_AUTO_MINIMIZE, false) == true) {
+            shouldAutoMinimizeAfterCast = true
+        }
         if (intent?.getBooleanExtra(TvScreenCastService.EXTRA_REQUEST_CAST, false) == true) {
             isAttachOnly = TvScreenCastService.isServiceRunning
             launchProjectionAfterPermissions()
@@ -165,26 +169,12 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
 
-                    "requestAudioPermission" -> {
-                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                            val audioIntent = Intent(this, TvScreenCastService::class.java).apply {
-                                action = TvScreenCastService.ACTION_REFRESH_AUDIO
-                            }
-                            startService(audioIntent)
-                            result.success(true)
-                        } else {
-                            pendingProjectionAfterPerm = false
-                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERMISSIONS)
-                            result.success(false)
-                        }
-                    }
-
                     "getStatus" -> {
                         result.success(
                             mapOf(
                                 "running" to TvScreenCastService.isServiceRunning,
                                 "json" to TvScreenCastService.latestStatusJson,
-                                "hasAudioPermission" to (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                                "accessibilityEnabled" to (TvRemoteAccessibilityService.instance != null)
                             )
                         )
                     }
@@ -272,27 +262,16 @@ class MainActivity : FlutterActivity() {
     private fun launchProjectionAfterPermissions() {
         projectionPromptInFlight = true
         projectionPromptStartedAtMs = System.currentTimeMillis()
-        val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("persistent_cast", true) && TvRemoteAccessibilityService.instance != null) {
+        if (TvRemoteAccessibilityService.instance != null) {
             TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
                 System.currentTimeMillis() + 20_000L
-        }
-        val askedAudioOnce = prefs.getBoolean("asked_audio_once", false)
-        if (!askedAudioOnce &&
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-        ) {
-            prefs.edit().putBoolean("asked_audio_once", true).apply()
-            pendingProjectionAfterPerm = true
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERMISSIONS)
-            return
         }
         launchMediaProjectionIntentNow()
     }
 
     private fun launchMediaProjectionIntentNow() {
         try {
-            val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
-            if (prefs.getBoolean("persistent_cast", true)) {
+            if (TvRemoteAccessibilityService.instance != null) {
                 TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
                     System.currentTimeMillis() + 15_000L
             }
@@ -314,19 +293,9 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_PERMISSIONS) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-                TvScreenCastService.isServiceRunning
-            ) {
-                val audioIntent = Intent(this, TvScreenCastService::class.java).apply {
-                    action = TvScreenCastService.ACTION_REFRESH_AUDIO
-                }
-                startService(audioIntent)
-            }
-            if (pendingProjectionAfterPerm) {
-                pendingProjectionAfterPerm = false
-                launchMediaProjectionIntentNow()
-            }
+        if (requestCode == REQ_PERMISSIONS && pendingProjectionAfterPerm) {
+            pendingProjectionAfterPerm = false
+            launchMediaProjectionIntentNow()
         }
     }
 
@@ -365,7 +334,16 @@ class MainActivity : FlutterActivity() {
                     startService(intent)
                 }
                 res?.success(mapOf("started" to true, "casting" to true))
+                if (shouldAutoMinimizeAfterCast && !TvScreenCastService.isLockedNow) {
+                    shouldAutoMinimizeAfterCast = false
+                    window?.decorView?.postDelayed({
+                        if (!TvScreenCastService.isLockedNow) {
+                            moveTaskToBack(true)
+                        }
+                    }, 350L)
+                }
             } else {
+                shouldAutoMinimizeAfterCast = false
                 if (!isAttachOnly) {
                     startServiceWithoutProjection()
                     res?.success(mapOf("started" to true, "casting" to false))

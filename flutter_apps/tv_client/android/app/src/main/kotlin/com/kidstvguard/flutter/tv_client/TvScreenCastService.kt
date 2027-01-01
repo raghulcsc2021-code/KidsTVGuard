@@ -46,12 +46,8 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Calendar
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -65,7 +61,6 @@ class TvScreenCastService : Service() {
         const val ACTION_STOP = "com.kidstvguard.flutter.tv_client.ACTION_STOP"
         const val ACTION_LOCAL_COMMAND = "com.kidstvguard.flutter.tv_client.ACTION_LOCAL_COMMAND"
         const val ACTION_REFRESH_PORT_FORWARD = "com.kidstvguard.flutter.tv_client.ACTION_REFRESH_PORT_FORWARD"
-        const val ACTION_REFRESH_AUDIO = "com.kidstvguard.flutter.tv_client.ACTION_REFRESH_AUDIO"
 
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
@@ -73,6 +68,8 @@ class TvScreenCastService : Service() {
         const val EXTRA_CMD_MINUTES = "cmd_minutes"
         const val EXTRA_CMD_TEXT = "cmd_text"
         const val EXTRA_REQUEST_CAST = "request_cast"
+        const val EXTRA_AUTO_MINIMIZE = "auto_minimize"
+        const val PREFS_NAME = "kidstvguard_prefs"
 
         const val BROADCAST_STATUS = "com.kidstvguard.flutter.tv_client.STATUS_UPDATE"
         const val EXTRA_JSON = "status_json"
@@ -101,13 +98,14 @@ class TvScreenCastService : Service() {
     private val running = AtomicBoolean(false)
     private val casting = AtomicBoolean(false)
     private val audioActive = AtomicBoolean(false)
-    private val activeViewers = AtomicInteger(0)
 
     private val latestJpeg = AtomicReference<ByteArray?>(null)
     private val frameSeq = AtomicLong(0L)
     private val frameLock = Object()
 
-    private val audioClientQueues = CopyOnWriteArrayList<LinkedBlockingQueue<ByteArray>>()
+    private val latestAudioChunk = AtomicReference<ByteArray?>(null)
+    private val audioSeq = AtomicLong(0L)
+    private val audioLock = Object()
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -139,11 +137,7 @@ class TvScreenCastService : Service() {
     @Volatile private var relayConnected: Boolean = false
     @Volatile private var relayStatus: String = "Starting Cloud Relay..."
     @Volatile private var castError: String = ""
-    @Volatile private var audioError: String = ""
-    @Volatile private var persistentCast: Boolean = true
     private var mqttRelay: MqttRelayClient? = null
-    private var webRtcStreamer: WebRtcStreamer? = null
-    @Volatile private var webRtcConnected: Boolean = false
     private var lastRelayFrameMs: Long = 0L
     private var lastRelayStatusMs: Long = 0L
 
@@ -158,9 +152,49 @@ class TvScreenCastService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun restorePersistentState() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        isLocked = prefs.getBoolean("saved_is_locked", false)
+        timerEndMs = prefs.getLong("saved_timer_end_ms", 0L)
+        timerTotalSec = prefs.getInt("saved_timer_total_sec", 0)
+        watchedSeconds = prefs.getInt("saved_watched_seconds", 0)
+        lastParentMessage = prefs.getString("saved_last_message", lastParentMessage) ?: lastParentMessage
+        messageTimestampMs = prefs.getLong("saved_message_ts", 0L)
+        qualityLevel = prefs.getString("saved_quality", "medium") ?: "medium"
+        bedtimeStartHour = prefs.getInt("saved_bedtime_start", 21)
+        bedtimeEndHour = prefs.getInt("saved_bedtime_end", 6)
+        dailyLimitMin = prefs.getInt("saved_daily_limit", 120)
+
+        if (timerEndMs > 0L && System.currentTimeMillis() >= timerEndMs) {
+            timerEndMs = 0L
+            isLocked = true
+            lastParentMessage = "Time's up! TV is locked until parent unlocks it."
+        }
+        isLockedNow = isLocked
+        recomputeAiMetrics()
+    }
+
+    private fun savePersistentState(wasRunning: Boolean = running.get(), wasCasting: Boolean? = null) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+            .putBoolean("saved_was_running", wasRunning)
+            .putBoolean("saved_is_locked", isLocked)
+            .putLong("saved_timer_end_ms", timerEndMs)
+            .putInt("saved_timer_total_sec", timerTotalSec)
+            .putInt("saved_watched_seconds", watchedSeconds)
+            .putString("saved_last_message", lastParentMessage)
+            .putLong("saved_message_ts", messageTimestampMs)
+            .putString("saved_quality", qualityLevel)
+            .putInt("saved_bedtime_start", bedtimeStartHour)
+            .putInt("saved_bedtime_end", bedtimeEndHour)
+            .putInt("saved_daily_limit", dailyLimitMin)
+        if (wasCasting != null) {
+            editor.putBoolean("saved_was_casting", wasCasting)
+        }
+        editor.apply()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
-        persistentCast = prefs.getBoolean("persistent_cast", true)
         when (intent?.action) {
             ACTION_START, null -> {
                 val code = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -173,15 +207,17 @@ class TvScreenCastService : Service() {
 
                 if (!running.getAndSet(true)) {
                     isServiceRunning = true
-                    watchedSeconds = 0
                     rapidSceneChanges = 0
-                    isLocked = false
-                    isLockedNow = false
+                    restorePersistentState()
+                    savePersistentState(wasRunning = true)
                     initAndStartRelay()
                     startHttpServer()
                     startDiscoveryServer()
                     startTickerLoop()
                     refreshPortForwardAsync()
+                    if (isLocked) {
+                        bringLockScreenToFront(requestCast = false)
+                    }
                 }
                 if (hasProjection && data != null) {
                     startProjection(code, data)
@@ -204,14 +240,6 @@ class TvScreenCastService : Service() {
                 refreshPortForwardAsync()
             }
 
-            ACTION_REFRESH_AUDIO -> {
-                val proj = mediaProjection
-                if (proj != null && !audioActive.get()) {
-                    startAudioCapture(proj)
-                    publishStatus()
-                }
-            }
-
             ACTION_LOCAL_COMMAND -> {
                 val cmd = intent.getStringExtra(EXTRA_CMD_ACTION) ?: ""
                 val mins = intent.getIntExtra(EXTRA_CMD_MINUTES, 15)
@@ -220,6 +248,7 @@ class TvScreenCastService : Service() {
             }
 
             ACTION_STOP -> {
+                savePersistentState(wasRunning = false, wasCasting = false)
                 stopEverything()
                 return START_NOT_STICKY
             }
@@ -285,17 +314,6 @@ class TvScreenCastService : Service() {
             prefs.edit().putString("room_code", code).apply()
         }
         roomCode = code
-        webRtcStreamer?.dispose()
-        webRtcStreamer = WebRtcStreamer(
-            context = this,
-            sendSignal = { subtopic, json ->
-                mqttRelay?.publishWebRtcSignal(subtopic, json)
-            },
-            onConnectionStateChanged = { ok ->
-                webRtcConnected = ok
-                publishStatus()
-            }
-        )
         mqttRelay?.stop()
         mqttRelay = MqttRelayClient(
             roomCode = code,
@@ -315,11 +333,6 @@ class TvScreenCastService : Service() {
                 relayConnected = ok
                 relayStatus = msg
                 publishStatus()
-            },
-            onWebRtcSignal = { kind, msg ->
-                executor.execute {
-                    webRtcStreamer?.handleSignal(kind, msg)
-                }
             }
         ).also { it.start() }
     }
@@ -496,6 +509,7 @@ class TvScreenCastService : Service() {
 
             casting.set(true)
             castError = ""
+            savePersistentState(wasRunning = true, wasCasting = true)
             startAudioCapture(projection)
 
             imageReader?.setOnImageAvailableListener({ reader ->
@@ -511,12 +525,6 @@ class TvScreenCastService : Service() {
                         return@setOnImageAvailableListener
                     }
                     lastFrameCaptureMs = now
-
-                    val hasViewers = activeViewers.get() > 0 || relayConnected || webRtcConnected
-                    frameCounter++
-                    if (!hasViewers && frameCounter % 30 != 0) {
-                        return@setOnImageAvailableListener
-                    }
 
                     val plane = image.planes[0]
                     val buffer = plane.buffer
@@ -548,30 +556,25 @@ class TvScreenCastService : Service() {
                             }
                         }
 
-                        if (webRtcConnected) {
-                            webRtcStreamer?.pushBitmap(bitmap)
+                        val jpegQuality = when (qualityLevel) {
+                            "low" -> 42
+                            "high" -> 70
+                            else -> 55
+                        }
+                        val out = ByteArrayOutputStream(32 * 1024)
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+                        val jpegBytes = out.toByteArray()
+                        latestJpeg.set(jpegBytes)
+                        frameSeq.incrementAndGet()
+                        synchronized(frameLock) {
+                            frameLock.notifyAll()
+                        }
+                        if (relayConnected && now - lastRelayFrameMs >= 200L) {
+                            lastRelayFrameMs = now
+                            executor.execute { mqttRelay?.publishFrame(jpegBytes) }
                         }
 
-                        if (!webRtcConnected || activeViewers.get() > 0) {
-                            val jpegQuality = when (qualityLevel) {
-                                "low" -> 42
-                                "high" -> 70
-                                else -> 55
-                            }
-                            val out = ByteArrayOutputStream(32 * 1024)
-                            bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
-                            val jpegBytes = out.toByteArray()
-                            latestJpeg.set(jpegBytes)
-                            frameSeq.incrementAndGet()
-                            synchronized(frameLock) {
-                                frameLock.notifyAll()
-                            }
-                            if (!webRtcConnected && relayConnected && now - lastRelayFrameMs >= 200L) {
-                                lastRelayFrameMs = now
-                                executor.execute { mqttRelay?.publishFrame(jpegBytes) }
-                            }
-                        }
-
+                        frameCounter++
                         if (frameCounter % 15 == 0) {
                             analyzeBitmap(bitmap)
                         }
@@ -591,12 +594,18 @@ class TvScreenCastService : Service() {
     }
 
     private fun startAudioCapture(projection: MediaProjection) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             audioActive.set(false)
-            audioError = "Needs Audio permission on TV"
             return
         }
         try {
+            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build()
+
             val audioFormat = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(AUDIO_SAMPLE_RATE)
@@ -609,73 +618,33 @@ class TvScreenCastService : Service() {
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(2048)
 
-            var recorder: AudioRecord? = null
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    val config = AudioPlaybackCaptureConfiguration.Builder(projection)
-                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                        .build()
-                    val playbackRec = AudioRecord.Builder()
-                        .setAudioFormat(audioFormat)
-                        .setBufferSizeInBytes(minBuf * 4)
-                        .setAudioPlaybackCaptureConfig(config)
-                        .build()
-                    if (playbackRec.state == AudioRecord.STATE_INITIALIZED) {
-                        recorder = playbackRec
-                    } else {
-                        playbackRec.release()
-                    }
-                } catch (_: Exception) {
-                }
-            } else {
-                val micRec = AudioRecord.Builder()
-                    .setAudioSource(android.media.MediaRecorder.AudioSource.DEFAULT)
-                    .setAudioFormat(audioFormat)
-                    .setBufferSizeInBytes(minBuf * 4)
-                    .build()
-                if (micRec.state == AudioRecord.STATE_INITIALIZED) {
-                    recorder = micRec
-                } else {
-                    micRec.release()
-                }
-            }
+            val recorder = AudioRecord.Builder()
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(minBuf * 2)
+                .setAudioPlaybackCaptureConfig(config)
+                .build()
 
-            if (recorder == null) {
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
                 audioActive.set(false)
-                audioError = "Audio capture unavailable on this device"
                 return
             }
 
             audioRecord = recorder
             recorder.startRecording()
             audioActive.set(true)
-            audioError = ""
 
             executor.execute {
-                val buf = ByteArray(1280)
-                val relayAccumulator = ByteArrayOutputStream(8192)
+                val buf = ByteArray(1024)
                 while (running.get() && audioActive.get()) {
                     try {
                         val read = recorder.read(buf, 0, buf.size)
                         if (read > 0) {
                             val copy = buf.copyOf(read)
-                            for (q in audioClientQueues) {
-                                if (!q.offer(copy)) {
-                                    q.poll()
-                                    q.offer(copy)
-                                }
-                            }
-                            if (relayConnected) {
-                                relayAccumulator.write(copy)
-                                if (relayAccumulator.size() >= 7680) {
-                                    val batch = relayAccumulator.toByteArray()
-                                    relayAccumulator.reset()
-                                    executor.execute { mqttRelay?.publishAudio(batch) }
-                                }
-                            } else if (relayAccumulator.size() > 0) {
-                                relayAccumulator.reset()
+                            latestAudioChunk.set(copy)
+                            audioSeq.incrementAndGet()
+                            synchronized(audioLock) {
+                                audioLock.notifyAll()
                             }
                         }
                     } catch (_: Exception) {
@@ -683,16 +652,17 @@ class TvScreenCastService : Service() {
                     }
                 }
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             audioActive.set(false)
-            audioError = e.message ?: "Audio capture error"
         }
     }
 
     private fun stopProjectionOnly() {
         casting.set(false)
         audioActive.set(false)
-        audioClientQueues.clear()
+        synchronized(audioLock) {
+            audioLock.notifyAll()
+        }
         try {
             audioRecord?.stop()
         } catch (_: Exception) {
@@ -823,10 +793,14 @@ class TvScreenCastService : Service() {
                     isLocked = true
                     isLockedNow = true
                     lastParentMessage = "Time's up! TV is locked until parent unlocks it."
+                    savePersistentState()
                     bringLockScreenToFront(requestCast = false)
                 } else if (isLocked && watchedSeconds % 2 == 0) {
                     // Keep lock screen in front so TV remote cannot escape it
                     bringLockScreenToFront(requestCast = false)
+                }
+                if (watchedSeconds % 10 == 0) {
+                    savePersistentState()
                 }
                 recomputeAiMetrics()
                 publishStatus()
@@ -1011,30 +985,28 @@ class TvScreenCastService : Service() {
         out.write(header)
         out.flush()
 
-        val clientQueue = LinkedBlockingQueue<ByteArray>(96)
-        audioClientQueues.add(clientQueue)
-        var lastWriteMs = System.currentTimeMillis()
-        val silenceKeepAlive = ByteArray(320)
-        try {
-            while (running.get()) {
-                val chunk = clientQueue.poll(400L, TimeUnit.MILLISECONDS)
-                if (chunk != null) {
-                    out.write(chunk)
-                    while (true) {
-                        val next = clientQueue.poll() ?: break
-                        out.write(next)
+        var lastSeq = -1L
+        while (running.get()) {
+            try {
+                if (audioActive.get()) {
+                    synchronized(audioLock) {
+                        if (audioSeq.get() == lastSeq) {
+                            audioLock.wait(250L)
+                        }
                     }
-                    out.flush()
-                    lastWriteMs = System.currentTimeMillis()
-                } else if (System.currentTimeMillis() - lastWriteMs >= 1000L) {
-                    out.write(silenceKeepAlive)
-                    out.flush()
-                    lastWriteMs = System.currentTimeMillis()
+                    val seq = audioSeq.get()
+                    val chunk = latestAudioChunk.get()
+                    if (chunk != null && seq != lastSeq) {
+                        lastSeq = seq
+                        out.write(chunk)
+                        out.flush()
+                    }
+                } else {
+                    Thread.sleep(300L)
                 }
+            } catch (_: Exception) {
+                break
             }
-        } catch (_: Exception) {
-        } finally {
-            audioClientQueues.remove(clientQueue)
         }
     }
 
@@ -1052,33 +1024,28 @@ class TvScreenCastService : Service() {
 
         var lastSentSeq = -1L
         var lastSentTimeMs = 0L
-        activeViewers.incrementAndGet()
-        try {
-            while (running.get()) {
-                try {
-                    if (casting.get()) {
-                        synchronized(frameLock) {
-                            if (frameSeq.get() == lastSentSeq) {
-                                frameLock.wait(250L)
-                            }
+        while (running.get()) {
+            try {
+                if (casting.get()) {
+                    synchronized(frameLock) {
+                        if (frameSeq.get() == lastSentSeq) {
+                            frameLock.wait(250L)
                         }
-                        val now = System.currentTimeMillis()
-                        val currentSeq = frameSeq.get()
-                        val jpeg = latestJpeg.get()
-                        if (jpeg != null && (currentSeq != lastSentSeq || now - lastSentTimeMs >= 900L)) {
-                            lastSentSeq = currentSeq
-                            lastSentTimeMs = now
-                            writeMjpegFrame(out, jpeg)
-                        }
-                    } else {
-                        Thread.sleep(300L)
                     }
-                } catch (_: Exception) {
-                    break
+                    val now = System.currentTimeMillis()
+                    val currentSeq = frameSeq.get()
+                    val jpeg = latestJpeg.get()
+                    if (jpeg != null && (currentSeq != lastSentSeq || now - lastSentTimeMs >= 900L)) {
+                        lastSentSeq = currentSeq
+                        lastSentTimeMs = now
+                        writeMjpegFrame(out, jpeg)
+                    }
+                } else {
+                    Thread.sleep(300L)
                 }
+            } catch (_: Exception) {
+                break
             }
-        } finally {
-            activeViewers.decrementAndGet().coerceAtLeast(0)
         }
     }
 
@@ -1148,7 +1115,6 @@ class TvScreenCastService : Service() {
             put("portForwardStatus", portForwardStatus)
             put("roomCode", roomCode)
             put("relayConnected", relayConnected)
-            put("webrtcConnected", webRtcConnected)
             put("relayStatus", relayStatus)
             put("castError", castError)
         }.toString()
@@ -1207,10 +1173,6 @@ class TvScreenCastService : Service() {
             }
             "request_cast", "sync_cast" -> {
                 if (!casting.get()) {
-                    if (persistentCast && remote != null) {
-                        TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
-                            System.currentTimeMillis() + 8000L
-                    }
                     showCastPromptNotification()
                     bringLockScreenToFront(requestCast = true)
                 } else {
@@ -1218,23 +1180,6 @@ class TvScreenCastService : Service() {
                         frameLock.notifyAll()
                     }
                 }
-            }
-            "night_filter" -> {
-                val enabled = params["enabled"] == "1" || params["enabled"] == "true"
-                if (remote != null) {
-                    remote.setNightFilter(enabled)
-                    handled = true
-                } else {
-                    handled = false
-                }
-            }
-            "set_persistent_cast" -> {
-                val enabled = params["enabled"] != "0" && params["enabled"] != "false"
-                persistentCast = enabled
-                getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
-                    .edit()
-                    .putBoolean("persistent_cast", enabled)
-                    .apply()
             }
             "timer" -> {
                 val clamped = minutes.coerceIn(1, 360)
@@ -1316,6 +1261,7 @@ class TvScreenCastService : Service() {
             }
             else -> handled = false
         }
+        savePersistentState()
         publishStatus()
         startForegroundWithType(casting.get())
         return handled
@@ -1371,15 +1317,14 @@ class TvScreenCastService : Service() {
         running.set(false)
         isServiceRunning = false
         isLockedNow = false
-        webRtcStreamer?.dispose()
-        webRtcStreamer = null
-        webRtcConnected = false
         mqttRelay?.stop()
         mqttRelay = null
         synchronized(frameLock) {
             frameLock.notifyAll()
         }
-        audioClientQueues.clear()
+        synchronized(audioLock) {
+            audioLock.notifyAll()
+        }
         try {
             serverSocket?.close()
         } catch (_: Exception) {

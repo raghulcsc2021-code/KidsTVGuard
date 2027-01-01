@@ -15,6 +15,12 @@ class BootReceiver : BroadcastReceiver() {
             action == "android.intent.action.QUICKBOOT_POWERON" ||
             action == "com.htc.intent.action.QUICKBOOT_POWERON"
         ) {
+            val prefs = context.getSharedPreferences(TvScreenCastService.PREFS_NAME, Context.MODE_PRIVATE)
+            val wasRunning = prefs.getBoolean("saved_was_running", true)
+            val wasCasting = prefs.getBoolean("saved_was_casting", true)
+
+            if (!wasRunning) return
+
             val serviceIntent = Intent(context, TvScreenCastService::class.java).apply {
                 this.action = TvScreenCastService.ACTION_START
             }
@@ -24,25 +30,24 @@ class BootReceiver : BroadcastReceiver() {
                 context.startService(serviceIntent)
             }
 
-            val prefs = context.getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
-            prefs.edit().putBoolean("pending_boot_autostart", true).apply()
-
-            // On Android TV boxes where AccessibilityService is active, overlay permission is granted,
-            // or Android < 10, bring up MainActivity on boot so screen casting starts automatically.
-            val canLaunchFromBg = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-                Settings.canDrawOverlays(context) ||
-                TvRemoteAccessibilityService.instance != null
-            if (canLaunchFromBg) {
-                prefs.edit().putBoolean("pending_boot_autostart", false).apply()
-                TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
-                    System.currentTimeMillis() + 25_000L
-                try {
-                    val activityIntent = Intent(context, MainActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                        putExtra(TvScreenCastService.EXTRA_REQUEST_CAST, true)
+            if (wasCasting) {
+                prefs.edit().putBoolean("pending_boot_autostart", true).apply()
+                val canLaunchFromBg = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                    Settings.canDrawOverlays(context) ||
+                    TvRemoteAccessibilityService.instance != null
+                if (canLaunchFromBg) {
+                    prefs.edit().putBoolean("pending_boot_autostart", false).apply()
+                    TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
+                        System.currentTimeMillis() + 25_000L
+                    try {
+                        val activityIntent = Intent(context, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            putExtra(TvScreenCastService.EXTRA_REQUEST_CAST, true)
+                            putExtra(TvScreenCastService.EXTRA_AUTO_MINIMIZE, true)
+                        }
+                        context.startActivity(activityIntent)
+                    } catch (_: Exception) {
                     }
-                    context.startActivity(activityIntent)
-                } catch (_: Exception) {
                 }
             }
         }

@@ -41,37 +41,31 @@ jobs:
             fi
           done
 
-      - name: Build Flutter TV Client APK & Play Store AAB
+      - name: Build Flutter TV Client APK
         working-directory: flutter_apps/tv_client
-        run: |
-          flutter build apk --release
-          flutter build appbundle --release
+        run: flutter build apk --release
 
-      - name: Build Flutter Phone Viewer APK & Play Store AAB
+      - name: Build Flutter Phone Viewer APK
         working-directory: flutter_apps/phone_viewer
-        run: |
-          flutter build apk --release
-          flutter build appbundle --release
+        run: flutter build apk --release
 
-      - name: Prepare direct APK & AAB files
+      - name: Prepare direct APK files
         run: |
           mkdir -p dist_apks
           cp flutter_apps/tv_client/build/app/outputs/flutter-apk/app-release.apk dist_apks/kidstvguard-flutter-tv-client.apk
           cp flutter_apps/phone_viewer/build/app/outputs/flutter-apk/app-release.apk dist_apks/kidstvguard-flutter-phone-viewer.apk
-          cp flutter_apps/tv_client/build/app/outputs/bundle/release/app-release.aab dist_apks/kidstvguard-flutter-tv-client.aab
-          cp flutter_apps/phone_viewer/build/app/outputs/bundle/release/app-release.aab dist_apks/kidstvguard-flutter-phone-viewer.aab
 
-      - name: Publish direct APKs & Play Store AABs to GitHub Release (latest)
+      - name: Publish direct APKs to GitHub Release (latest)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="latest"
-          FILES="dist_apks/kidstvguard-flutter-tv-client.apk dist_apks/kidstvguard-flutter-phone-viewer.apk dist_apks/kidstvguard-flutter-tv-client.aab dist_apks/kidstvguard-flutter-phone-viewer.aab"
+          FILES="dist_apks/kidstvguard-flutter-tv-client.apk dist_apks/kidstvguard-flutter-phone-viewer.apk"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
           else
             gh release create "$TAG" $FILES \
-              --title "KidsTVGuard Flutter APKs & Play Store AABs (Latest Signed)" \
-              --notes "Direct signed APK and Play Store AAB downloads (no ZIP)." \
+              --title "KidsTVGuard Flutter APKs (Latest Signed Release)" \
+              --notes "Direct signed APK downloads (no ZIP)." \
               --target "${{ github.sha }}"
           fi

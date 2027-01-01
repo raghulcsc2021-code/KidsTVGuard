@@ -73,15 +73,17 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             mainHandler.removeCallbacks(autoScanRunnable)
             mainHandler.postDelayed(autoScanRunnable, 450L)
 
-            val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+            val prefs = getSharedPreferences(TvScreenCastService.PREFS_NAME, Context.MODE_PRIVATE)
             val pendingBoot = prefs.getBoolean("pending_boot_autostart", false)
-            if (pendingBoot || !TvScreenCastService.isServiceRunning) {
+            val wasCasting = prefs.getBoolean("saved_was_casting", false)
+            if (pendingBoot || (wasCasting && !TvScreenCastService.isServiceRunning)) {
                 prefs.edit().putBoolean("pending_boot_autostart", false).apply()
                 autoAcceptProjectionUntilMs = System.currentTimeMillis() + 25_000L
                 try {
                     val launchIntent = Intent(this, MainActivity::class.java).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                         putExtra(TvScreenCastService.EXTRA_REQUEST_CAST, true)
+                        putExtra(TvScreenCastService.EXTRA_AUTO_MINIMIZE, true)
                     }
                     startActivity(launchIntent)
                 } catch (_: Exception) {
@@ -187,7 +189,12 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
             val resId = node.viewIdResourceName?.lowercase() ?: ""
 
-            if (keywords.any { kw -> text == kw || desc == kw || (text.isNotEmpty() && text.contains(kw)) || (desc.isNotEmpty() && desc.contains(kw)) }) {
+            if (keywords.any { kw ->
+                    text == kw || desc == kw ||
+                        (text.isNotEmpty() && text.contains(kw)) ||
+                        (desc.isNotEmpty() && desc.contains(kw))
+                }
+            ) {
                 if (clickOrTapNode(node)) return true
             }
             if (resId == "android:id/button1" || resId.endsWith(":id/button1")) {
