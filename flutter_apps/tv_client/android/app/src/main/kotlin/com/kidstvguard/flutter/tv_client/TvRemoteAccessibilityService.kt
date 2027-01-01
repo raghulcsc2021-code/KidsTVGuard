@@ -3,11 +3,13 @@ package com.kidstvguard.flutter.tv_client
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -49,6 +51,18 @@ class TvRemoteAccessibilityService : AccessibilityService() {
     private var cursorParams: WindowManager.LayoutParams? = null
     private var nightFilterView: View? = null
     private val hideRunnable = Runnable { cursorView?.visibility = View.GONE }
+    private val autoScanRunnable = object : Runnable {
+        override fun run() {
+            val now = System.currentTimeMillis()
+            if (now < autoAcceptProjectionUntilMs) {
+                tryAutoAcceptDialogs()
+            }
+            if (now < autoConfirmPowerOffUntilMs) {
+                tryAutoConfirmPowerOff()
+            }
+            mainHandler.postDelayed(this, 450L)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -56,25 +70,90 @@ class TvRemoteAccessibilityService : AccessibilityService() {
         mainHandler.post {
             initCursorOverlay()
             initNightFilterOverlay()
+            mainHandler.removeCallbacks(autoScanRunnable)
+            mainHandler.postDelayed(autoScanRunnable, 450L)
+
+            val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+            val pendingBoot = prefs.getBoolean("pending_boot_autostart", false)
+            if (pendingBoot || !TvScreenCastService.isServiceRunning) {
+                prefs.edit().putBoolean("pending_boot_autostart", false).apply()
+                autoAcceptProjectionUntilMs = System.currentTimeMillis() + 25_000L
+                try {
+                    val launchIntent = Intent(this, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        putExtra(TvScreenCastService.EXTRA_REQUEST_CAST, true)
+                    }
+                    startActivity(launchIntent)
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val now = System.currentTimeMillis()
         if (now < autoAcceptProjectionUntilMs) {
-            val root = rootInActiveWindow ?: return
+            tryAutoAcceptDialogs()
+        }
+        if (now < autoConfirmPowerOffUntilMs) {
+            tryAutoConfirmPowerOff()
+        }
+    }
+
+    private fun collectCandidateRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        try {
+            windows?.forEach { w ->
+                w.root?.let { roots.add(it) }
+            }
+        } catch (_: Exception) {
+        }
+        rootInActiveWindow?.let { r ->
+            if (roots.none { it == r }) roots.add(r)
+        }
+        return roots
+    }
+
+    private fun tryAutoAcceptDialogs() {
+        for (root in collectCandidateRoots()) {
             val pkg = root.packageName?.toString() ?: ""
-            if (pkg.contains("systemui") || pkg.contains("packageinstaller") || pkg == "android") {
-                if (findAndClickButton(root, listOf("start now", "allow", "cast", "accept", "start"))) {
-                    autoAcceptProjectionUntilMs = 0L
+            if (pkg.contains("systemui") ||
+                pkg.contains("packageinstaller") ||
+                pkg.contains("permissioncontroller") ||
+                pkg == "android"
+            ) {
+                val clickedSystem = findAndClickButton(
+                    root,
+                    listOf(
+                        "start now",
+                        "while using the app",
+                        "only this time",
+                        "share screen",
+                        "allow",
+                        "accept",
+                        "cast",
+                        "start"
+                    )
+                )
+                if (clickedSystem) {
+                    if (pkg.contains("systemui")) {
+                        autoAcceptProjectionUntilMs = 0L
+                    }
+                    return
+                }
+            } else if (pkg == packageName) {
+                if (findAndClickButton(root, listOf("start tv guard"))) {
                     return
                 }
             }
         }
-        if (now < autoConfirmPowerOffUntilMs) {
-            val root = rootInActiveWindow ?: return
+    }
+
+    private fun tryAutoConfirmPowerOff() {
+        for (root in collectCandidateRoots()) {
             if (findAndClickButton(root, listOf("power off", "shut down", "turn off"))) {
                 autoConfirmPowerOffUntilMs = 0L
+                return
             }
         }
     }
@@ -90,9 +169,9 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
             val resId = node.viewIdResourceName?.lowercase() ?: ""
 
-            if (node.isClickable && node.isEnabled) {
-                if (keywords.any { kw -> text == kw || desc == kw || text.contains(kw) }) {
-                    return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if ((node.isClickable || node.isFocusable) && node.isEnabled) {
+                if (keywords.any { kw -> text == kw || desc == kw || text.contains(kw) || desc.contains(kw) }) {
+                    if (clickOrTapNode(node)) return true
                 }
                 if (resId == "android:id/button1" || resId.endsWith(":id/button1")) {
                     button1Node = node
@@ -103,7 +182,19 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             }
         }
         if (button1Node != null) {
-            return button1Node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            return clickOrTapNode(button1Node)
+        }
+        return false
+    }
+
+    private fun clickOrTapNode(node: AccessibilityNodeInfo): Boolean {
+        if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true
+        }
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+            return dispatchTapPx(rect.centerX().toFloat(), rect.centerY().toFloat(), 45L)
         }
         return false
     }

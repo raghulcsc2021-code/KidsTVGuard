@@ -24,11 +24,18 @@ class BootReceiver : BroadcastReceiver() {
                 context.startService(serviceIntent)
             }
 
-            // On Android TV boxes where overlay permission is granted (or Android < 10),
-            // also bring up MainActivity on boot so screen casting can start immediately.
+            val prefs = context.getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+            prefs.edit().putBoolean("pending_boot_autostart", true).apply()
+
+            // On Android TV boxes where AccessibilityService is active, overlay permission is granted,
+            // or Android < 10, bring up MainActivity on boot so screen casting starts automatically.
             val canLaunchFromBg = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-                Settings.canDrawOverlays(context)
+                Settings.canDrawOverlays(context) ||
+                TvRemoteAccessibilityService.instance != null
             if (canLaunchFromBg) {
+                prefs.edit().putBoolean("pending_boot_autostart", false).apply()
+                TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
+                    System.currentTimeMillis() + 25_000L
                 try {
                     val activityIntent = Intent(context, MainActivity::class.java).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP

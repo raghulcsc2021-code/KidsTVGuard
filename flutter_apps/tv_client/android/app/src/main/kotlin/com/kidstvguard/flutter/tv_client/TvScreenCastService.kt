@@ -46,7 +46,10 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Calendar
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -102,9 +105,7 @@ class TvScreenCastService : Service() {
     private val frameSeq = AtomicLong(0L)
     private val frameLock = Object()
 
-    private val latestAudioChunk = AtomicReference<ByteArray?>(null)
-    private val audioSeq = AtomicLong(0L)
-    private val audioLock = Object()
+    private val audioClientQueues = CopyOnWriteArrayList<LinkedBlockingQueue<ByteArray>>()
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -597,9 +598,7 @@ class TvScreenCastService : Service() {
                     }
                 } catch (_: Exception) {
                 }
-            }
-
-            if (recorder == null) {
+            } else {
                 val micRec = AudioRecord.Builder()
                     .setAudioSource(android.media.MediaRecorder.AudioSource.DEFAULT)
                     .setAudioFormat(audioFormat)
@@ -625,15 +624,27 @@ class TvScreenCastService : Service() {
 
             executor.execute {
                 val buf = ByteArray(1280)
+                val relayAccumulator = ByteArrayOutputStream(8192)
                 while (running.get() && audioActive.get()) {
                     try {
                         val read = recorder.read(buf, 0, buf.size)
                         if (read > 0) {
                             val copy = buf.copyOf(read)
-                            latestAudioChunk.set(copy)
-                            audioSeq.incrementAndGet()
-                            synchronized(audioLock) {
-                                audioLock.notifyAll()
+                            for (q in audioClientQueues) {
+                                if (!q.offer(copy)) {
+                                    q.poll()
+                                    q.offer(copy)
+                                }
+                            }
+                            if (relayConnected) {
+                                relayAccumulator.write(copy)
+                                if (relayAccumulator.size() >= 7680) {
+                                    val batch = relayAccumulator.toByteArray()
+                                    relayAccumulator.reset()
+                                    executor.execute { mqttRelay?.publishAudio(batch) }
+                                }
+                            } else if (relayAccumulator.size() > 0) {
+                                relayAccumulator.reset()
                             }
                         }
                     } catch (_: Exception) {
@@ -650,9 +661,7 @@ class TvScreenCastService : Service() {
     private fun stopProjectionOnly() {
         casting.set(false)
         audioActive.set(false)
-        synchronized(audioLock) {
-            audioLock.notifyAll()
-        }
+        audioClientQueues.clear()
         try {
             audioRecord?.stop()
         } catch (_: Exception) {
@@ -971,38 +980,30 @@ class TvScreenCastService : Service() {
         out.write(header)
         out.flush()
 
-        var lastSeq = -1L
+        val clientQueue = LinkedBlockingQueue<ByteArray>(96)
+        audioClientQueues.add(clientQueue)
         var lastWriteMs = System.currentTimeMillis()
         val silenceKeepAlive = ByteArray(320)
-        while (running.get()) {
-            try {
-                if (audioActive.get()) {
-                    synchronized(audioLock) {
-                        if (audioSeq.get() == lastSeq) {
-                            audioLock.wait(250L)
-                        }
+        try {
+            while (running.get()) {
+                val chunk = clientQueue.poll(400L, TimeUnit.MILLISECONDS)
+                if (chunk != null) {
+                    out.write(chunk)
+                    while (true) {
+                        val next = clientQueue.poll() ?: break
+                        out.write(next)
                     }
-                    val seq = audioSeq.get()
-                    val chunk = latestAudioChunk.get()
-                    if (chunk != null && seq != lastSeq) {
-                        lastSeq = seq
-                        out.write(chunk)
-                        out.flush()
-                        lastWriteMs = System.currentTimeMillis()
-                    } else if (System.currentTimeMillis() - lastWriteMs >= 1000L) {
-                        out.write(silenceKeepAlive)
-                        out.flush()
-                        lastWriteMs = System.currentTimeMillis()
-                    }
-                } else {
+                    out.flush()
+                    lastWriteMs = System.currentTimeMillis()
+                } else if (System.currentTimeMillis() - lastWriteMs >= 1000L) {
                     out.write(silenceKeepAlive)
                     out.flush()
                     lastWriteMs = System.currentTimeMillis()
-                    Thread.sleep(400L)
                 }
-            } catch (_: Exception) {
-                break
             }
+        } catch (_: Exception) {
+        } finally {
+            audioClientQueues.remove(clientQueue)
         }
     }
 
@@ -1338,9 +1339,7 @@ class TvScreenCastService : Service() {
         synchronized(frameLock) {
             frameLock.notifyAll()
         }
-        synchronized(audioLock) {
-            audioLock.notifyAll()
-        }
+        audioClientQueues.clear()
         try {
             serverSocket?.close()
         } catch (_: Exception) {

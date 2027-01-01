@@ -32,6 +32,8 @@ class MainActivity : FlutterActivity() {
     private var pendingStartResult: MethodChannel.Result? = null
     private var isAttachOnly: Boolean = false
     private var pendingProjectionAfterPerm: Boolean = false
+    private var projectionPromptInFlight: Boolean = false
+    private var projectionPromptStartedAtMs: Long = 0L
     private var eventSink: EventChannel.EventSink? = null
     private var receiverRegistered = false
 
@@ -90,9 +92,15 @@ class MainActivity : FlutterActivity() {
                     "startGuard" -> {
                         val requestCast = call.argument<Boolean>("requestCast") ?: true
                         if (requestCast) {
-                            pendingStartResult = result
-                            isAttachOnly = false
-                            launchProjectionAfterPermissions()
+                            if (projectionPromptInFlight &&
+                                System.currentTimeMillis() - projectionPromptStartedAtMs < 15_000L
+                            ) {
+                                result.success(mapOf("started" to TvScreenCastService.isServiceRunning, "casting" to false))
+                            } else {
+                                pendingStartResult = result
+                                isAttachOnly = false
+                                launchProjectionAfterPermissions()
+                            }
                         } else {
                             requestRequiredPermissionsIfNeeded()
                             startServiceWithoutProjection()
@@ -101,9 +109,15 @@ class MainActivity : FlutterActivity() {
                     }
 
                     "enableScreenCast" -> {
-                        pendingStartResult = result
-                        isAttachOnly = TvScreenCastService.isServiceRunning
-                        launchProjectionAfterPermissions()
+                        if (projectionPromptInFlight &&
+                            System.currentTimeMillis() - projectionPromptStartedAtMs < 15_000L
+                        ) {
+                            result.success(mapOf("started" to TvScreenCastService.isServiceRunning, "casting" to false))
+                        } else {
+                            pendingStartResult = result
+                            isAttachOnly = TvScreenCastService.isServiceRunning
+                            launchProjectionAfterPermissions()
+                        }
                     }
 
                     "stopGuard" -> {
@@ -256,7 +270,13 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun launchProjectionAfterPermissions() {
+        projectionPromptInFlight = true
+        projectionPromptStartedAtMs = System.currentTimeMillis()
         val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("persistent_cast", true) && TvRemoteAccessibilityService.instance != null) {
+            TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
+                System.currentTimeMillis() + 20_000L
+        }
         val askedAudioOnce = prefs.getBoolean("asked_audio_once", false)
         if (!askedAudioOnce &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
@@ -274,12 +294,13 @@ class MainActivity : FlutterActivity() {
             val prefs = getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
             if (prefs.getBoolean("persistent_cast", true) && TvRemoteAccessibilityService.instance != null) {
                 TvRemoteAccessibilityService.autoAcceptProjectionUntilMs =
-                    System.currentTimeMillis() + 8000L
+                    System.currentTimeMillis() + 15_000L
             }
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             @Suppress("DEPRECATION")
             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
         } catch (_: Exception) {
+            projectionPromptInFlight = false
             val res = pendingStartResult
             pendingStartResult = null
             if (!isAttachOnly) startServiceWithoutProjection()
@@ -324,6 +345,7 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_MEDIA_PROJECTION) {
+            projectionPromptInFlight = false
             val res = pendingStartResult
             pendingStartResult = null
             if (resultCode == Activity.RESULT_OK && data != null) {

@@ -79,6 +79,29 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
 
+                    "startPcmFeed" -> {
+                        val sampleRate = call.argument<Int>("sampleRate") ?: 16000
+                        val gain = call.argument<Double>("gain")?.toFloat()
+                        if (gain != null) {
+                            audioGain = gain.coerceIn(0.5f, 3.0f)
+                        }
+                        initDirectPcmTrack(sampleRate)
+                        result.success(true)
+                    }
+
+                    "writePcmFeed" -> {
+                        val pcm = call.argument<ByteArray>("pcm")
+                        if (pcm != null && pcm.isNotEmpty()) {
+                            writeDirectPcm(pcm)
+                        }
+                        result.success(true)
+                    }
+
+                    "stopPcmFeed" -> {
+                        stopAudioStream()
+                        result.success(true)
+                    }
+
                     "savePref" -> {
                         val key = call.argument<String>("key") ?: ""
                         val value = call.argument<String>("value") ?: ""
@@ -227,6 +250,68 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
         }
         audioTrack = null
+    }
+
+    private fun initDirectPcmTrack(sampleRate: Int) {
+        stopAudioStream()
+        try {
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(2048)
+
+            val trackBuilder = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 4)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+
+            val track = trackBuilder.build()
+            audioTrack = track
+            track.play()
+            audioPlaying.set(true)
+        } catch (_: Exception) {
+            audioPlaying.set(false)
+        }
+    }
+
+    private fun writeDirectPcm(pcm: ByteArray) {
+        val track = audioTrack ?: return
+        if (!audioPlaying.get()) return
+        try {
+            val copy = pcm.copyOf()
+            val g = audioGain
+            if (g != 1.0f && copy.size >= 2) {
+                var i = 0
+                while (i + 1 < copy.size) {
+                    val lo = copy[i].toInt() and 0xFF
+                    val hi = copy[i + 1].toInt()
+                    val sample = ((hi shl 8) or lo).toShort().toInt()
+                    val boosted = (sample * g).toInt().coerceIn(-32768, 32767)
+                    copy[i] = (boosted and 0xFF).toByte()
+                    copy[i + 1] = ((boosted shr 8) and 0xFF).toByte()
+                    i += 2
+                }
+            }
+            track.write(copy, 0, copy.size)
+        } catch (_: Exception) {
+        }
     }
 
     private fun requestRuntimePermissions() {

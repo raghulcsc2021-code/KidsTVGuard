@@ -75,6 +75,11 @@ class MqttRelayClient(
         publish("kidstvguard/$roomCode/frame", jpeg)
     }
 
+    fun publishAudio(pcm: ByteArray) {
+        if (!connected.get() || pcm.isEmpty()) return
+        publish("kidstvguard/$roomCode/audio", pcm)
+    }
+
     private fun connectAndLoop(host: String, port: Int) {
         onStateChanged(false, "Connecting relay ($host)...")
         val s = Socket()

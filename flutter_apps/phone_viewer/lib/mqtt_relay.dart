@@ -10,12 +10,14 @@ class PhoneMqttRelay {
     required this.onFrame,
     required this.onStatusJson,
     required this.onStateChanged,
+    this.onAudio,
   });
 
   final String roomCode;
   final void Function(Uint8List jpeg) onFrame;
   final void Function(String json) onStatusJson;
   final void Function(bool connected, String status) onStateChanged;
+  final void Function(Uint8List pcm)? onAudio;
 
   static const List<List<Object>> _brokers = [
     ['broker.emqx.io', 1883],
@@ -97,6 +99,7 @@ class PhoneMqttRelay {
                   onStateChanged(true, 'Cloud Relay Connected (Room: $roomCode)');
                   s.add(_buildSubscribePacket(1, 'kidstvguard/$roomCode/frame'));
                   s.add(_buildSubscribePacket(2, 'kidstvguard/$roomCode/status'));
+                  s.add(_buildSubscribePacket(3, 'kidstvguard/$roomCode/audio'));
                   _pingTimer?.cancel();
                   _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
                     if (_connected && _socket != null) {
@@ -121,6 +124,8 @@ class PhoneMqttRelay {
                     onFrame(body);
                   } else if (topic.endsWith('/status')) {
                     onStatusJson(utf8.decode(body));
+                  } else if (topic.endsWith('/audio')) {
+                    onAudio?.call(body);
                   }
                 }
               }

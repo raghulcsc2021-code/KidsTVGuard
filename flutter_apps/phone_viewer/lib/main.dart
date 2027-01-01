@@ -491,6 +491,10 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
           _framesInWindow++;
           _frameNotifier.value = jpeg;
         },
+        onAudio: (pcm) {
+          if (!_connected || !_audioEnabled || !_audioStarted) return;
+          _nativeChannel.invokeMethod('writePcmFeed', {'pcm': pcm});
+        },
         onStatusJson: (jsonStr) {
           try {
             _applyStatusMap(jsonDecode(jsonStr) as Map<String, dynamic>);
@@ -500,6 +504,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
           if (mounted) setState(() => _reachabilityOk = ok);
         },
       )..start();
+      if (_audioEnabled) _startAudio();
       return;
     }
 
@@ -567,14 +572,21 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   }
 
   Future<void> _startAudio() async {
-    if (!_connected || !_audioEnabled || _useRelayMode) return;
+    if (!_connected || !_audioEnabled) return;
     try {
       _audioStarted = true;
-      await _nativeChannel.invokeMethod('startAudio', {
-        'url': '$_baseUrl/audio',
-        'sampleRate': _audioSampleRate,
-        'gain': _audioGain,
-      });
+      if (_useRelayMode) {
+        await _nativeChannel.invokeMethod('startPcmFeed', {
+          'sampleRate': _audioSampleRate,
+          'gain': _audioGain,
+        });
+      } else {
+        await _nativeChannel.invokeMethod('startAudio', {
+          'url': '$_baseUrl/audio',
+          'sampleRate': _audioSampleRate,
+          'gain': _audioGain,
+        });
+      }
     } catch (_) {
       _audioStarted = false;
     }
