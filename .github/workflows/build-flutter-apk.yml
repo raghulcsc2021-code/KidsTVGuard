@@ -41,31 +41,26 @@ jobs:
             fi
           done
 
-      - name: Build Flutter TV Client APK
+      - name: Build Unified Dual-Role Flutter APK (TV + Phone)
         working-directory: flutter_apps/tv_client
-        run: flutter build apk --release
-
-      - name: Build Flutter Phone Viewer APK
-        working-directory: flutter_apps/phone_viewer
         run: flutter build apk --release
 
       - name: Prepare direct APK files
         run: |
           mkdir -p dist_apks
-          cp flutter_apps/tv_client/build/app/outputs/flutter-apk/app-release.apk dist_apks/kidstvguard-flutter-tv-client.apk
-          cp flutter_apps/phone_viewer/build/app/outputs/flutter-apk/app-release.apk dist_apks/kidstvguard-flutter-phone-viewer.apk
+          cp flutter_apps/tv_client/build/app/outputs/flutter-apk/app-release.apk dist_apks/kidstvguard-dual-role.apk
 
       - name: Publish direct APKs to GitHub Release (latest)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="latest"
-          FILES="dist_apks/kidstvguard-flutter-tv-client.apk dist_apks/kidstvguard-flutter-phone-viewer.apk"
+          FILES="dist_apks/kidstvguard-dual-role.apk"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
           else
             gh release create "$TAG" $FILES \
-              --title "KidsTVGuard Flutter APKs (Latest Signed Release)" \
-              --notes "Direct signed APK downloads (no ZIP)." \
+              --title "KidsTVGuard Dual-Role APK (Latest Signed Release)" \
+              --notes "Unified dual-role APK with TV Box Client and Phone Parent Viewer." \
               --target "${{ github.sha }}"
           fi

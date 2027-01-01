@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'phone_viewer_page.dart';
+
 void main() {
   runApp(const KidsTvGuardTvApp());
 }
@@ -15,7 +17,7 @@ class KidsTvGuardTvApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'KidsTVGuard TV',
+      title: 'KidsTVGuard',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF0B1120),
@@ -24,7 +26,288 @@ class KidsTvGuardTvApp extends StatelessWidget {
           secondary: Color(0xFF22C55E),
         ),
       ),
-      home: const TvClientHomePage(),
+      home: const DualRoleShell(),
+    );
+  }
+}
+
+class DualRoleShell extends StatefulWidget {
+  const DualRoleShell({super.key});
+
+  @override
+  State<DualRoleShell> createState() => _DualRoleShellState();
+}
+
+class _DualRoleShellState extends State<DualRoleShell> {
+  static const MethodChannel _prefsChannel =
+      MethodChannel('com.kidstvguard.flutter.phone_viewer/native');
+
+  String _role = ''; // '', 'tv', 'phone'
+  bool _loading = true;
+  bool _rememberChoice = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSavedRole();
+  }
+
+  Future<void> _loadSavedRole() async {
+    try {
+      final saved = await _prefsChannel.invokeMethod<String>(
+        'getPref',
+        {'key': 'app_role'},
+      );
+      if (!mounted) return;
+      if (saved == 'tv' || saved == 'phone') {
+        setState(() {
+          _role = saved!;
+          _loading = false;
+        });
+        return;
+      }
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _loading = false);
+  }
+
+  Future<void> _selectRole(String role) async {
+    if (_rememberChoice) {
+      try {
+        await _prefsChannel.invokeMethod('savePref', {
+          'key': 'app_role',
+          'value': role,
+        });
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() => _role = role);
+  }
+
+  Future<void> _switchRole() async {
+    try {
+      await _prefsChannel.invokeMethod('savePref', {
+        'key': 'app_role',
+        'value': '',
+      });
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _role = '');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Scaffold(
+        backgroundColor: Color(0xFF0B1120),
+        body: Center(
+          child: CircularProgressIndicator(color: Color(0xFF38BDF8)),
+        ),
+      );
+    }
+
+    if (_role == 'tv' || _role == 'phone') {
+      return Stack(
+        children: [
+          _role == 'tv'
+              ? const TvClientHomePage()
+              : const PhoneViewerHomePage(),
+          SafeArea(
+            child: Align(
+              alignment: Alignment.topRight,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 8, right: 12),
+                child: Material(
+                  color: const Color(0xCC1E293B),
+                  borderRadius: BorderRadius.circular(20),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(20),
+                    onTap: _switchRole,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _role == 'tv' ? Icons.tv : Icons.phone_android,
+                            size: 14,
+                            color: const Color(0xFF38BDF8),
+                          ),
+                          const SizedBox(width: 6),
+                          const Text(
+                            'Switch Role',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFFF8FAFC),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF0B1120),
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Icon(
+                    Icons.shield_rounded,
+                    size: 56,
+                    color: Color(0xFF38BDF8),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'KidsTVGuard',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFFF8FAFC),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Dual-Role App • Choose how this device will be used',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: Color(0xFF94A3B8),
+                    ),
+                  ),
+                  const SizedBox(height: 28),
+                  _RoleCard(
+                    icon: Icons.tv_rounded,
+                    accent: const Color(0xFF22C55E),
+                    title: 'Android TV Box (Client)',
+                    subtitle:
+                        'Run on the kids TV box to stream screen, audio & enforce timers/locks.',
+                    onTap: () => _selectRole('tv'),
+                  ),
+                  const SizedBox(height: 16),
+                  _RoleCard(
+                    icon: Icons.phone_android_rounded,
+                    accent: const Color(0xFF38BDF8),
+                    title: 'Parent Phone (Viewer & Remote)',
+                    subtitle:
+                        'Monitor live TV, control timers, send break alerts & connect over Wi-Fi or Relay.',
+                    onTap: () => _selectRole('phone'),
+                  ),
+                  const SizedBox(height: 20),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Checkbox(
+                        value: _rememberChoice,
+                        activeColor: const Color(0xFF38BDF8),
+                        onChanged: (v) =>
+                            setState(() => _rememberChoice = v ?? true),
+                      ),
+                      const Text(
+                        'Remember my choice on startup',
+                        style: TextStyle(
+                          color: Color(0xFFCBD5E1),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RoleCard extends StatelessWidget {
+  const _RoleCard({
+    required this.icon,
+    required this.accent,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final Color accent;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: const Color(0xFF1E293B),
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: accent.withValues(alpha: 0.45)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(icon, size: 32, color: accent),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFFF8FAFC),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitle,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: Color(0xFF94A3B8),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.arrow_forward_ios_rounded, size: 16, color: accent),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
