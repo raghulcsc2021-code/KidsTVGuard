@@ -13,12 +13,19 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.kidstvguard.tv.service.AutoCastAccessibilityService
 import com.kidstvguard.tv.service.ScreenCastService
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import kotlin.random.Random
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        const val PREFS_NAME = "kidstvguard_prefs"
+        const val KEY_AUTO_CAST = "auto_cast_enabled"
+        const val EXTRA_AUTO_CAST = "extra_auto_cast"
+    }
 
     private lateinit var tvPairingInfo: TextView
     private lateinit var tvPairingCode: TextView
@@ -27,9 +34,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAiStatus: TextView
     private lateinit var tvParentMessage: TextView
 
+    private var launchedForAutoCast = false
+
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        AutoCastAccessibilityService.clearAwaitingPermission()
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             val serviceIntent = Intent(this, ScreenCastService::class.java).apply {
                 action = ScreenCastService.ACTION_START
@@ -37,6 +47,10 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ScreenCastService.EXTRA_RESULT_DATA, result.data)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
+            if (launchedForAutoCast) {
+                launchedForAutoCast = false
+                moveTaskToBack(true)
+            }
         } else {
             tvStatus.text = "Screen capture permission denied."
         }
@@ -71,9 +85,12 @@ class MainActivity : AppCompatActivity() {
         tvPairingInfo.text = "Stream Endpoint: http://$ip:${ScreenCastService.STREAM_PORT}"
         tvPairingCode.text = "Pairing Code: $code"
 
+        // Always keep the lightweight standby HTTP server listening on port 8080.
+        ensureStandbyServer()
+
         findViewById<Button>(R.id.btnStartCast).setOnClickListener {
-            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+            launchedForAutoCast = false
+            requestScreenCapture()
         }
 
         findViewById<Button>(R.id.btnStopCast).setOnClickListener {
@@ -82,6 +99,24 @@ class MainActivity : AppCompatActivity() {
             }
             startService(stopIntent)
             tvStatus.text = getString(R.string.status_idle)
+        }
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val autoCastEnabled = prefs.getBoolean(KEY_AUTO_CAST, true)
+        launchedForAutoCast = intent?.getBooleanExtra(EXTRA_AUTO_CAST, false) == true
+
+        if ((launchedForAutoCast || autoCastEnabled) && !ScreenCastService.isProjectionActive) {
+            requestScreenCapture()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_AUTO_CAST, false) && !ScreenCastService.isProjectionActive) {
+            launchedForAutoCast = true
+            ensureStandbyServer()
+            requestScreenCapture()
         }
     }
 
@@ -102,6 +137,22 @@ class MainActivity : AppCompatActivity() {
             unregisterReceiver(statusReceiver)
         } catch (_: Exception) {
         }
+    }
+
+    private fun ensureStandbyServer() {
+        if (!ScreenCastService.isServerRunning) {
+            val serverIntent = Intent(this, ScreenCastService::class.java).apply {
+                action = ScreenCastService.ACTION_START_SERVER
+            }
+            ContextCompat.startForegroundService(this, serverIntent)
+        }
+    }
+
+    private fun requestScreenCapture() {
+        // Arm the optional AccessibilityService fallback right before launching the system dialog.
+        AutoCastAccessibilityService.markAwaitingPermission()
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projectionLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
     private fun getLocalIpAddress(): String? {
