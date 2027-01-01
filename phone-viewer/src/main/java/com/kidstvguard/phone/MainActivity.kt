@@ -42,9 +42,16 @@ class MainActivity : AppCompatActivity() {
         webViewStream.settings.loadWithOverviewMode = true
         webViewStream.settings.useWideViewPort = true
 
+        val prefs = getSharedPreferences("kidstvguard_phone", MODE_PRIVATE)
+        val savedUrl = prefs.getString("tv_url", null)
+        if (!savedUrl.isNullOrBlank()) {
+            etTvUrl.setText(savedUrl)
+        }
+
         findViewById<Button>(R.id.btnConnect).setOnClickListener {
             val baseUrl = etTvUrl.text.toString().trim().trimEnd('/')
             if (baseUrl.isNotEmpty()) {
+                prefs.edit().putString("tv_url", baseUrl).apply()
                 webViewStream.loadUrl("$baseUrl/stream")
                 polling = true
                 pollStatus(baseUrl)
@@ -77,6 +84,22 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnBreakMsg).setOnClickListener {
             val msg = URLEncoder.encode("Eye break time! Please rest your eyes for 5 minutes.", "UTF-8")
             sendCommand("action=message&text=$msg", "Break alert sent to TV.")
+        }
+
+        findViewById<Button>(R.id.btnQuota60).setOnClickListener {
+            sendCommand("action=quota&minutes=60", "Daily quota set to 60 minutes.")
+        }
+
+        findViewById<Button>(R.id.btnQuota120).setOnClickListener {
+            sendCommand("action=quota&minutes=120", "Daily quota set to 120 minutes.")
+        }
+
+        findViewById<Button>(R.id.btnResetDaily).setOnClickListener {
+            sendCommand("action=reset_daily", "Daily watch counter reset & TV unlocked.")
+        }
+
+        findViewById<Button>(R.id.btnToggleBedtime).setOnClickListener {
+            sendCommand("action=bedtime", "Toggled bedtime lock (9 PM - 6 AM).")
         }
     }
 
@@ -116,11 +139,15 @@ class MainActivity : AppCompatActivity() {
                 val blueLight = json.optInt("blueLightPct", 0)
                 val remaining = json.optLong("timerRemainingSec", 0L)
                 val locked = json.optBoolean("locked", false)
+                val watchedMin = json.optLong("dailyWatchedMin", 0L)
+                val limitMin = json.optLong("dailyLimitMin", 120L)
+                val bedtimeEnabled = json.optBoolean("bedtimeLockEnabled", true)
 
                 mainHandler.post {
                     tvAiScore.text = "AI Safety Score: $score / 100" + if (locked) " (LOCKED)" else ""
-                    tvAiSummary.text = "$summary\nBrightness: $brightness% • Blue-light: $blueLight%" +
-                        if (remaining > 0) " • Timer: ${remaining / 60}m ${remaining % 60}s" else ""
+                    val timerPart = if (remaining > 0) " • Timer: ${remaining / 60}m ${remaining % 60}s" else ""
+                    val bedtimePart = if (bedtimeEnabled) "ON" else "OFF"
+                    tvAiSummary.text = "$summary\nBrightness: $brightness% • Blue-light: $blueLight%$timerPart\nToday: ${watchedMin}m / ${limitMin}m • Bedtime Guard: $bedtimePart"
                 }
             } catch (_: Exception) {
             } finally {

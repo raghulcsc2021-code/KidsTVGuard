@@ -89,9 +89,56 @@ class ScreenCastService : Service() {
     private var frameCounter: Int = 0
     private var lastViewerEncodeMs: Long = 0L
 
+    private var dailyDateKey: String = ""
+    private var dailyWatchedSec: Long = 0L
+    private var dailyLimitMin: Long = 120L
+    private var bedtimeLockEnabled: Boolean = true
+    private var prefsLoaded: Boolean = false
+
+    private val prefs by lazy {
+        getSharedPreferences("kidstvguard_prefs", Context.MODE_PRIVATE)
+    }
+
+    private fun todayKey(): String {
+        val cal = java.util.Calendar.getInstance()
+        return "${cal.get(java.util.Calendar.YEAR)}-${cal.get(java.util.Calendar.DAY_OF_YEAR)}"
+    }
+
+    private fun isBedtimeHour(): Boolean {
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        return hour >= 21 || hour < 6
+    }
+
+    private fun loadDailyPrefsIfNeeded() {
+        if (prefsLoaded) return
+        prefsLoaded = true
+        val today = todayKey()
+        val savedDate = prefs.getString("daily_date", today) ?: today
+        dailyLimitMin = prefs.getLong("daily_limit_min", 120L)
+        bedtimeLockEnabled = prefs.getBoolean("bedtime_lock_enabled", true)
+        if (savedDate == today) {
+            dailyDateKey = savedDate
+            dailyWatchedSec = prefs.getLong("daily_watched_sec", 0L)
+        } else {
+            dailyDateKey = today
+            dailyWatchedSec = 0L
+            saveDailyPrefs()
+        }
+    }
+
+    private fun saveDailyPrefs() {
+        prefs.edit()
+            .putString("daily_date", dailyDateKey)
+            .putLong("daily_watched_sec", dailyWatchedSec)
+            .putLong("daily_limit_min", dailyLimitMin)
+            .putBoolean("bedtime_lock_enabled", bedtimeLockEnabled)
+            .apply()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        loadDailyPrefsIfNeeded()
         when (intent?.action) {
             ACTION_START_SERVER -> {
                 ensureServerRunning(withMediaProjection = false)
@@ -358,6 +405,11 @@ class ScreenCastService : Service() {
             put("blueLightPct", report.blueLightPct)
             put("summary", report.summary)
             put("message", lastParentMessage)
+            put("dailyWatchedMin", dailyWatchedSec / 60L)
+            put("dailyWatchedSec", dailyWatchedSec)
+            put("dailyLimitMin", dailyLimitMin)
+            put("bedtimeLockEnabled", bedtimeLockEnabled)
+            put("bedtimeActive", bedtimeLockEnabled && isBedtimeHour())
         }.toString()
         serveJson(out, json)
     }
@@ -396,6 +448,31 @@ class ScreenCastService : Service() {
                 broadcastUpdate("Message received from parent")
                 serveJson(out, """{"ok":true,"action":"message"}""")
             }
+            "quota" -> {
+                val mins = (params["minutes"]?.toLongOrNull() ?: 120L).coerceIn(5L, 720L)
+                dailyLimitMin = mins
+                saveDailyPrefs()
+                lastParentMessage = "Daily TV limit set to ${mins} minutes."
+                broadcastUpdate(statusTextForCurrentState())
+                serveJson(out, """{"ok":true,"action":"quota","dailyLimitMin":$mins}""")
+            }
+            "bedtime" -> {
+                val enabled = params["enabled"]?.equals("true", ignoreCase = true) ?: !bedtimeLockEnabled
+                bedtimeLockEnabled = enabled
+                saveDailyPrefs()
+                lastParentMessage = if (enabled) "Bedtime lock (9 PM - 6 AM) enabled." else "Bedtime lock disabled."
+                broadcastUpdate(statusTextForCurrentState())
+                serveJson(out, """{"ok":true,"action":"bedtime","enabled":$enabled}""")
+            }
+            "reset_daily" -> {
+                dailyDateKey = todayKey()
+                dailyWatchedSec = 0L
+                isLocked = false
+                saveDailyPrefs()
+                lastParentMessage = "Daily TV watch counter reset by parent."
+                broadcastUpdate(statusTextForCurrentState())
+                serveJson(out, """{"ok":true,"action":"reset_daily"}""")
+            }
             else -> serveJson(out, """{"ok":false,"error":"unknown_action"}""")
         }
     }
@@ -404,6 +481,28 @@ class ScreenCastService : Service() {
         mainHandler.postDelayed(object : Runnable {
             override fun run() {
                 if (!running.get()) return
+                val today = todayKey()
+                if (dailyDateKey != today) {
+                    dailyDateKey = today
+                    dailyWatchedSec = 0L
+                    saveDailyPrefs()
+                }
+                if (isProjectionActive && !isLocked) {
+                    dailyWatchedSec++
+                    if (dailyWatchedSec % 30L == 0L) {
+                        saveDailyPrefs()
+                    }
+                    if (dailyLimitMin > 0L && dailyWatchedSec >= dailyLimitMin * 60L) {
+                        isLocked = true
+                        saveDailyPrefs()
+                        lastParentMessage = "Daily limit (${dailyLimitMin}m) reached! Time to rest."
+                        broadcastUpdate("LOCKED - Daily Quota Reached")
+                    } else if (bedtimeLockEnabled && isBedtimeHour()) {
+                        isLocked = true
+                        lastParentMessage = "Bedtime Guard active (9 PM - 6 AM). Goodnight!"
+                        broadcastUpdate("LOCKED - Bedtime Guard")
+                    }
+                }
                 if (timerEndMs > 0L) {
                     val remaining = timerEndMs - System.currentTimeMillis()
                     if (remaining <= 0L) {
