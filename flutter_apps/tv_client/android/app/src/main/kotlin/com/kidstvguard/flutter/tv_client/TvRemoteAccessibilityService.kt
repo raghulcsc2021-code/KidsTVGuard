@@ -93,14 +93,14 @@ class TvRemoteAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val now = System.currentTimeMillis()
         if (now < autoAcceptProjectionUntilMs) {
-            tryAutoAcceptDialogs()
+            tryAutoAcceptDialogs(event?.source)
         }
         if (now < autoConfirmPowerOffUntilMs) {
-            tryAutoConfirmPowerOff()
+            tryAutoConfirmPowerOff(event?.source)
         }
     }
 
-    private fun collectCandidateRoots(): List<AccessibilityNodeInfo> {
+    private fun collectCandidateRoots(eventSource: AccessibilityNodeInfo? = null): List<AccessibilityNodeInfo> {
         val roots = mutableListOf<AccessibilityNodeInfo>()
         try {
             windows?.forEach { w ->
@@ -111,11 +111,14 @@ class TvRemoteAccessibilityService : AccessibilityService() {
         rootInActiveWindow?.let { r ->
             if (roots.none { it == r }) roots.add(r)
         }
+        eventSource?.let { s ->
+            if (roots.none { it == s }) roots.add(s)
+        }
         return roots
     }
 
-    private fun tryAutoAcceptDialogs() {
-        for (root in collectCandidateRoots()) {
+    private fun tryAutoAcceptDialogs(eventSource: AccessibilityNodeInfo? = null) {
+        for (root in collectCandidateRoots(eventSource)) {
             val pkg = root.packageName?.toString() ?: ""
             if (pkg.contains("systemui") ||
                 pkg.contains("packageinstaller") ||
@@ -149,13 +152,28 @@ class TvRemoteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun tryAutoConfirmPowerOff() {
-        for (root in collectCandidateRoots()) {
+    private fun tryAutoConfirmPowerOff(eventSource: AccessibilityNodeInfo? = null) {
+        for (root in collectCandidateRoots(eventSource)) {
             if (findAndClickButton(root, listOf("power off", "shut down", "turn off"))) {
                 autoConfirmPowerOffUntilMs = 0L
                 return
             }
         }
+    }
+
+    private fun performClickUpTree(start: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = start
+        var depth = 0
+        while (current != null && depth < 4) {
+            if (current.isClickable && current.isEnabled) {
+                if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true
+                }
+            }
+            current = current.parent
+            depth++
+        }
+        return false
     }
 
     private fun findAndClickButton(root: AccessibilityNodeInfo, keywords: List<String>): Boolean {
@@ -169,13 +187,11 @@ class TvRemoteAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
             val resId = node.viewIdResourceName?.lowercase() ?: ""
 
-            if ((node.isClickable || node.isFocusable) && node.isEnabled) {
-                if (keywords.any { kw -> text == kw || desc == kw || text.contains(kw) || desc.contains(kw) }) {
-                    if (clickOrTapNode(node)) return true
-                }
-                if (resId == "android:id/button1" || resId.endsWith(":id/button1")) {
-                    button1Node = node
-                }
+            if (keywords.any { kw -> text == kw || desc == kw || (text.isNotEmpty() && text.contains(kw)) || (desc.isNotEmpty() && desc.contains(kw)) }) {
+                if (clickOrTapNode(node)) return true
+            }
+            if (resId == "android:id/button1" || resId.endsWith(":id/button1")) {
+                button1Node = node
             }
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { queue.add(it) }
@@ -188,7 +204,7 @@ class TvRemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun clickOrTapNode(node: AccessibilityNodeInfo): Boolean {
-        if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        if (performClickUpTree(node)) {
             return true
         }
         val rect = Rect()

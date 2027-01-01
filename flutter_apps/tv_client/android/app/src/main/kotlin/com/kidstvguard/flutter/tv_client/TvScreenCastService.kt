@@ -51,6 +51,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -100,6 +101,7 @@ class TvScreenCastService : Service() {
     private val running = AtomicBoolean(false)
     private val casting = AtomicBoolean(false)
     private val audioActive = AtomicBoolean(false)
+    private val activeViewers = AtomicInteger(0)
 
     private val latestJpeg = AtomicReference<ByteArray?>(null)
     private val frameSeq = AtomicLong(0L)
@@ -140,6 +142,8 @@ class TvScreenCastService : Service() {
     @Volatile private var audioError: String = ""
     @Volatile private var persistentCast: Boolean = true
     private var mqttRelay: MqttRelayClient? = null
+    private var webRtcStreamer: WebRtcStreamer? = null
+    @Volatile private var webRtcConnected: Boolean = false
     private var lastRelayFrameMs: Long = 0L
     private var lastRelayStatusMs: Long = 0L
 
@@ -281,6 +285,17 @@ class TvScreenCastService : Service() {
             prefs.edit().putString("room_code", code).apply()
         }
         roomCode = code
+        webRtcStreamer?.dispose()
+        webRtcStreamer = WebRtcStreamer(
+            context = this,
+            sendSignal = { subtopic, json ->
+                mqttRelay?.publishWebRtcSignal(subtopic, json)
+            },
+            onConnectionStateChanged = { ok ->
+                webRtcConnected = ok
+                publishStatus()
+            }
+        )
         mqttRelay?.stop()
         mqttRelay = MqttRelayClient(
             roomCode = code,
@@ -300,6 +315,11 @@ class TvScreenCastService : Service() {
                 relayConnected = ok
                 relayStatus = msg
                 publishStatus()
+            },
+            onWebRtcSignal = { kind, msg ->
+                executor.execute {
+                    webRtcStreamer?.handleSignal(kind, msg)
+                }
             }
         ).also { it.start() }
     }
@@ -492,6 +512,12 @@ class TvScreenCastService : Service() {
                     }
                     lastFrameCaptureMs = now
 
+                    val hasViewers = activeViewers.get() > 0 || relayConnected || webRtcConnected
+                    frameCounter++
+                    if (!hasViewers && frameCounter % 30 != 0) {
+                        return@setOnImageAvailableListener
+                    }
+
                     val plane = image.planes[0]
                     val buffer = plane.buffer
                     buffer.rewind()
@@ -522,25 +548,30 @@ class TvScreenCastService : Service() {
                             }
                         }
 
-                        val jpegQuality = when (qualityLevel) {
-                            "low" -> 42
-                            "high" -> 70
-                            else -> 55
-                        }
-                        val out = ByteArrayOutputStream(32 * 1024)
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
-                        val jpegBytes = out.toByteArray()
-                        latestJpeg.set(jpegBytes)
-                        frameSeq.incrementAndGet()
-                        synchronized(frameLock) {
-                            frameLock.notifyAll()
-                        }
-                        if (relayConnected && now - lastRelayFrameMs >= 200L) {
-                            lastRelayFrameMs = now
-                            executor.execute { mqttRelay?.publishFrame(jpegBytes) }
+                        if (webRtcConnected) {
+                            webRtcStreamer?.pushBitmap(bitmap)
                         }
 
-                        frameCounter++
+                        if (!webRtcConnected || activeViewers.get() > 0) {
+                            val jpegQuality = when (qualityLevel) {
+                                "low" -> 42
+                                "high" -> 70
+                                else -> 55
+                            }
+                            val out = ByteArrayOutputStream(32 * 1024)
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+                            val jpegBytes = out.toByteArray()
+                            latestJpeg.set(jpegBytes)
+                            frameSeq.incrementAndGet()
+                            synchronized(frameLock) {
+                                frameLock.notifyAll()
+                            }
+                            if (!webRtcConnected && relayConnected && now - lastRelayFrameMs >= 200L) {
+                                lastRelayFrameMs = now
+                                executor.execute { mqttRelay?.publishFrame(jpegBytes) }
+                            }
+                        }
+
                         if (frameCounter % 15 == 0) {
                             analyzeBitmap(bitmap)
                         }
@@ -1021,28 +1052,33 @@ class TvScreenCastService : Service() {
 
         var lastSentSeq = -1L
         var lastSentTimeMs = 0L
-        while (running.get()) {
-            try {
-                if (casting.get()) {
-                    synchronized(frameLock) {
-                        if (frameSeq.get() == lastSentSeq) {
-                            frameLock.wait(250L)
+        activeViewers.incrementAndGet()
+        try {
+            while (running.get()) {
+                try {
+                    if (casting.get()) {
+                        synchronized(frameLock) {
+                            if (frameSeq.get() == lastSentSeq) {
+                                frameLock.wait(250L)
+                            }
                         }
+                        val now = System.currentTimeMillis()
+                        val currentSeq = frameSeq.get()
+                        val jpeg = latestJpeg.get()
+                        if (jpeg != null && (currentSeq != lastSentSeq || now - lastSentTimeMs >= 900L)) {
+                            lastSentSeq = currentSeq
+                            lastSentTimeMs = now
+                            writeMjpegFrame(out, jpeg)
+                        }
+                    } else {
+                        Thread.sleep(300L)
                     }
-                    val now = System.currentTimeMillis()
-                    val currentSeq = frameSeq.get()
-                    val jpeg = latestJpeg.get()
-                    if (jpeg != null && (currentSeq != lastSentSeq || now - lastSentTimeMs >= 900L)) {
-                        lastSentSeq = currentSeq
-                        lastSentTimeMs = now
-                        writeMjpegFrame(out, jpeg)
-                    }
-                } else {
-                    Thread.sleep(300L)
+                } catch (_: Exception) {
+                    break
                 }
-            } catch (_: Exception) {
-                break
             }
+        } finally {
+            activeViewers.decrementAndGet().coerceAtLeast(0)
         }
     }
 
@@ -1112,6 +1148,7 @@ class TvScreenCastService : Service() {
             put("portForwardStatus", portForwardStatus)
             put("roomCode", roomCode)
             put("relayConnected", relayConnected)
+            put("webrtcConnected", webRtcConnected)
             put("relayStatus", relayStatus)
             put("castError", castError)
         }.toString()
@@ -1334,6 +1371,9 @@ class TvScreenCastService : Service() {
         running.set(false)
         isServiceRunning = false
         isLockedNow = false
+        webRtcStreamer?.dispose()
+        webRtcStreamer = null
+        webRtcConnected = false
         mqttRelay?.stop()
         mqttRelay = null
         synchronized(frameLock) {

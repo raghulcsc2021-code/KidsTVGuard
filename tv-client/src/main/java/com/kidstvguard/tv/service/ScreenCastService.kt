@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -30,16 +31,20 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Foreground service that captures the Android TV screen via MediaProjection,
- * runs on-device AI analysis, and exposes:
+ * Foreground service that runs continuously in standby on the Android TV box:
  *  - Port 8080: MJPEG live stream (/stream) + AI JSON status (/status) + remote control (/command)
+ *
+ * Frame encoding (JPEG compression) only runs when at least one phone viewer is
+ * connected to /stream, keeping the TV box virtually idle when nobody is watching.
  */
 class ScreenCastService : Service() {
 
     companion object {
+        const val ACTION_START_SERVER = "com.kidstvguard.tv.ACTION_START_SERVER"
         const val ACTION_START = "com.kidstvguard.tv.ACTION_START"
         const val ACTION_STOP = "com.kidstvguard.tv.ACTION_STOP"
         const val EXTRA_RESULT_CODE = "result_code"
@@ -52,9 +57,19 @@ class ScreenCastService : Service() {
         const val EXTRA_AI_TEXT = "ai_text"
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_LOCKED = "locked"
+
+        @Volatile
+        var isProjectionActive: Boolean = false
+            private set
+
+        @Volatile
+        var isServerRunning: Boolean = false
+            private set
     }
 
     private val running = AtomicBoolean(false)
+    private val serverStarted = AtomicBoolean(false)
+    private val activeViewers = AtomicInteger(0)
     private val latestJpeg = AtomicReference<ByteArray?>(null)
     private val latestAiReport = AtomicReference(
         AiFrameReport(100, "LOW", false, 50, 33, "AI Guard initialized")
@@ -72,29 +87,37 @@ class ScreenCastService : Service() {
     private var isLocked: Boolean = false
     private var lastParentMessage: String = ""
     private var frameCounter: Int = 0
+    private var lastViewerEncodeMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> {
-                if (!running.getAndSet(true)) {
-                    startForegroundNotification()
-                    aiEngine.resetSession()
-                    val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-                    @Suppress("DEPRECATION")
-                    val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
-                    if (code == Activity.RESULT_OK && data != null) {
-                        startProjection(code, data)
+            ACTION_START_SERVER -> {
+                ensureServerRunning(withMediaProjection = false)
+                broadcastUpdate(
+                    if (isProjectionActive) {
+                        statusTextForCurrentState()
+                    } else {
+                        "Standby server active on port $STREAM_PORT (waiting for cast permission)"
                     }
-                    startHttpServer()
-                    startTimerLoop()
-                    broadcastUpdate("Streaming active on port $STREAM_PORT")
+                )
+            }
+            ACTION_START -> {
+                val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                @Suppress("DEPRECATION")
+                val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+                val hasToken = code == Activity.RESULT_OK && data != null
+                ensureServerRunning(withMediaProjection = hasToken)
+                if (hasToken && data != null) {
+                    aiEngine.resetSession()
+                    startProjection(code, data)
+                    broadcastUpdate(statusTextForCurrentState())
                 }
             }
             ACTION_STOP -> stopEverything()
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {
@@ -102,7 +125,18 @@ class ScreenCastService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundNotification() {
+    private fun ensureServerRunning(withMediaProjection: Boolean) {
+        startForegroundNotification(withMediaProjection)
+        if (!running.getAndSet(true)) {
+            startTimerLoop()
+        }
+        if (!serverStarted.getAndSet(true)) {
+            isServerRunning = true
+            startHttpServer()
+        }
+    }
+
+    private fun startForegroundNotification(withMediaProjection: Boolean) {
         val channelId = "kidstvguard_cast"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -113,25 +147,58 @@ class ScreenCastService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(channel)
         }
+        val contentText = if (withMediaProjection || isProjectionActive) {
+            "On-demand screen cast active on port $STREAM_PORT"
+        } else {
+            "Standby server listening on port $STREAM_PORT"
+        }
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("KidsTVGuard TV Active")
-            .setContentText("Screen guard & AI safety monitor running on port $STREAM_PORT")
+            .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()
-        startForeground(101, notification)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fgType = if (withMediaProjection || isProjectionActive) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            try {
+                startForeground(101, notification, fgType)
+            } catch (_: Exception) {
+                startForeground(101, notification)
+            }
+        } else {
+            startForeground(101, notification)
+        }
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
+        releaseProjection()
+
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = mpm.getMediaProjection(resultCode, data)
+        val projection = mpm.getMediaProjection(resultCode, data) ?: return
+        mediaProjection = projection
+        isProjectionActive = true
+
+        projection.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                releaseProjection()
+                if (running.get()) {
+                    startForegroundNotification(withMediaProjection = false)
+                    broadcastUpdate("Cast stopped — standby server active on port $STREAM_PORT")
+                }
+            }
+        }, mainHandler)
 
         val width = 960
         val height = 540
         val dpi = resources.displayMetrics.densityDpi
 
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
+        virtualDisplay = projection.createVirtualDisplay(
             "KidsTVGuardDisplay",
             width,
             height,
@@ -145,6 +212,17 @@ class ScreenCastService : Service() {
         imageReader?.setOnImageAvailableListener({ reader ->
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
+                frameCounter++
+                val hasViewers = activeViewers.get() > 0
+                val now = System.currentTimeMillis()
+                val shouldRunAi = frameCounter % 30 == 0
+                val shouldEncodeForViewer = hasViewers && (now - lastViewerEncodeMs >= 120L)
+
+                // Stay virtually idle when no phone viewer is connected and AI check isn't due.
+                if (!shouldEncodeForViewer && !shouldRunAi) {
+                    return@setOnImageAvailableListener
+                }
+
                 val plane = image.planes[0]
                 val buffer = plane.buffer
                 val pixelStride = plane.pixelStride
@@ -158,17 +236,17 @@ class ScreenCastService : Service() {
                 bitmap.copyPixelsFromBuffer(buffer)
                 val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
 
-                val out = ByteArrayOutputStream()
-                cropped.compress(Bitmap.CompressFormat.JPEG, 60, out)
-                latestJpeg.set(out.toByteArray())
+                if (shouldEncodeForViewer) {
+                    val out = ByteArrayOutputStream()
+                    cropped.compress(Bitmap.CompressFormat.JPEG, 60, out)
+                    latestJpeg.set(out.toByteArray())
+                    lastViewerEncodeMs = now
+                }
 
-                frameCounter++
-                if (frameCounter % 15 == 0) {
+                if (shouldRunAi) {
                     val report = aiEngine.analyzeFrame(cropped)
                     latestAiReport.set(report)
-                    broadcastUpdate(
-                        if (isLocked) "LOCKED by Parent/Timer" else "Streaming active on port $STREAM_PORT"
-                    )
+                    broadcastUpdate(statusTextForCurrentState())
                 }
 
                 cropped.recycle()
@@ -180,6 +258,16 @@ class ScreenCastService : Service() {
         }, mainHandler)
     }
 
+    private fun statusTextForCurrentState(): String {
+        val viewers = activeViewers.get()
+        return when {
+            isLocked -> "LOCKED by Parent/Timer"
+            !isProjectionActive -> "Standby server active on port $STREAM_PORT"
+            viewers > 0 -> "Streaming live to $viewers viewer(s) on port $STREAM_PORT"
+            else -> "Ready on port $STREAM_PORT (idle — waiting for phone viewer)"
+        }
+    }
+
     private fun startHttpServer() {
         executor.execute {
             try {
@@ -189,6 +277,9 @@ class ScreenCastService : Service() {
                     executor.execute { handleClient(socket) }
                 }
             } catch (_: Exception) {
+            } finally {
+                serverStarted.set(false)
+                isServerRunning = false
             }
         }
     }
@@ -220,20 +311,31 @@ class ScreenCastService : Service() {
         out.write(header)
         out.flush()
 
-        while (running.get()) {
-            val jpeg = latestJpeg.get()
-            if (jpeg != null) {
-                val frameHeader = (
-                    "--frame\r\n" +
-                        "Content-Type: image/jpeg\r\n" +
-                        "Content-Length: ${jpeg.size}\r\n\r\n"
-                    ).toByteArray()
-                out.write(frameHeader)
-                out.write(jpeg)
-                out.write("\r\n".toByteArray())
-                out.flush()
+        activeViewers.incrementAndGet()
+        broadcastUpdate(statusTextForCurrentState())
+        try {
+            while (running.get()) {
+                val jpeg = latestJpeg.get()
+                if (jpeg != null) {
+                    val frameHeader = (
+                        "--frame\r\n" +
+                            "Content-Type: image/jpeg\r\n" +
+                            "Content-Length: ${jpeg.size}\r\n\r\n"
+                        ).toByteArray()
+                    out.write(frameHeader)
+                    out.write(jpeg)
+                    out.write("\r\n".toByteArray())
+                    out.flush()
+                }
+                Thread.sleep(150)
             }
-            Thread.sleep(150)
+        } catch (_: Exception) {
+            // Viewer disconnected
+        } finally {
+            activeViewers.decrementAndGet().coerceAtLeast(0)
+            if (running.get()) {
+                broadcastUpdate(statusTextForCurrentState())
+            }
         }
     }
 
@@ -243,7 +345,10 @@ class ScreenCastService : Service() {
             ((timerEndMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
         } else 0L
         val json = JSONObject().apply {
-            put("streaming", running.get())
+            put("streaming", running.get() && isProjectionActive)
+            put("serverRunning", isServerRunning)
+            put("projectionActive", isProjectionActive)
+            put("activeViewers", activeViewers.get())
             put("locked", isLocked)
             put("timerRemainingSec", remainingSec)
             put("safetyScore", report.safetyScore)
@@ -274,7 +379,7 @@ class ScreenCastService : Service() {
             "start" -> {
                 isLocked = false
                 lastParentMessage = "TV viewing unlocked by parent."
-                broadcastUpdate("Streaming active on port $STREAM_PORT")
+                broadcastUpdate(statusTextForCurrentState())
                 serveJson(out, """{"ok":true,"action":"start"}""")
             }
             "timer" -> {
@@ -307,7 +412,7 @@ class ScreenCastService : Service() {
                         lastParentMessage = "Time's up! Please turn off the TV and take a break."
                         broadcastUpdate("LOCKED - Timer Expired")
                     } else {
-                        broadcastUpdate("Streaming active on port $STREAM_PORT")
+                        broadcastUpdate(statusTextForCurrentState())
                     }
                 }
                 mainHandler.postDelayed(this, 1000L)
@@ -329,6 +434,7 @@ class ScreenCastService : Service() {
         }
 
         val intent = Intent(BROADCAST_STATUS).apply {
+            setPackage(packageName)
             putExtra(EXTRA_STATUS, statusText)
             putExtra(EXTRA_TIMER_TEXT, timerText)
             putExtra(EXTRA_AI_TEXT, "AI Safety: ${report.safetyScore}/100 | ${report.summary}")
@@ -365,15 +471,34 @@ class ScreenCastService : Service() {
         out.flush()
     }
 
+    private fun releaseProjection() {
+        isProjectionActive = false
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
+        virtualDisplay = null
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
+        imageReader = null
+        try {
+            mediaProjection?.stop()
+        } catch (_: Exception) {
+        }
+        mediaProjection = null
+    }
+
     private fun stopEverything() {
         running.set(false)
+        serverStarted.set(false)
+        isServerRunning = false
         try {
             serverSocket?.close()
         } catch (_: Exception) {
         }
-        virtualDisplay?.release()
-        imageReader?.close()
-        mediaProjection?.stop()
+        releaseProjection()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

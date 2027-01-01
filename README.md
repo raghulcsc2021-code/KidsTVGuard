@@ -28,3 +28,26 @@ Go to the **Actions** tab → click the latest workflow run → download both AP
 ```bash
 gradle :tv-client:assembleDebug :phone-viewer:assembleDebug --no-daemon
 ```
+
+## Android 10 TV Box (Non-Rooted) — Silent Background Cast & On-Demand Streaming
+To run `tv-client` (`com.kidstvguard.tv`) automatically in the background without tapping **"Start now?"** every time and encode video only when your phone viewer connects:
+
+1. Install the latest `tv-client-debug.apk` on your Android 10 TV Box.
+2. Enable **Developer Options → USB / Network Debugging** on the TV box.
+3. Run the one-time setup script from your computer:
+   ```bash
+   chmod +x scripts/setup-android10-box.sh
+   ./scripts/setup-android10-box.sh <TV-BOX-IP>
+   ```
+   This script:
+   - Grants `PROJECT_MEDIA allow` via `appops` (skips the "Start now?" dialog on most Android 10 TV boxes).
+   - Adds `com.kidstvguard.tv` to the Doze/battery optimization whitelist so the service stays alive.
+   - Enables the `AutoCastAccessibilityService` fallback (only clicks "Start now" when KidsTVGuard itself explicitly requests capture).
+   - Launches the app once in auto-cast mode.
+
+### How On-Demand Streaming Works
+- On boot, `BootReceiver` starts `ScreenCastService` in lightweight standby mode on port `8080`.
+- JPEG frame encoding is skipped whenever `activeViewers == 0` so the box stays idle.
+- When you open the phone viewer and connect to `http://<TV-BOX-IP>:8080/stream`, live encoding starts automatically and stops again as soon as you close the viewer.
+- Check `http://<TV-BOX-IP>:8080/status` to inspect `serverRunning`, `projectionActive`, and `activeViewers`.
+

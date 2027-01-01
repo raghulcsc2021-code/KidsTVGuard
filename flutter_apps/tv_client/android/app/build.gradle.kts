@@ -54,3 +54,7 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
+}

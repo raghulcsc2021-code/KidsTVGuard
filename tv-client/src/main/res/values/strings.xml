@@ -3,4 +3,5 @@
     <string name="start_casting">Start Screen Guard</string>
     <string name="stop_casting">Stop Screen Guard</string>
     <string name="status_idle">Idle - Ready to pair</string>
+    <string name="accessibility_service_description">Automatically taps \"Start now\" when KidsTVGuard requests screen casting on Android TV boxes.</string>
 </resources>

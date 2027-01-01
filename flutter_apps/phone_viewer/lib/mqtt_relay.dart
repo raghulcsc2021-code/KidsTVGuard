@@ -11,6 +11,7 @@ class PhoneMqttRelay {
     required this.onStatusJson,
     required this.onStateChanged,
     this.onAudio,
+    this.onWebRtcSignal,
   });
 
   final String roomCode;
@@ -18,6 +19,7 @@ class PhoneMqttRelay {
   final void Function(String json) onStatusJson;
   final void Function(bool connected, String status) onStateChanged;
   final void Function(Uint8List pcm)? onAudio;
+  final void Function(String kind, String jsonPayload)? onWebRtcSignal;
 
   static const List<List<Object>> _brokers = [
     ['broker.emqx.io', 1883],
@@ -52,6 +54,11 @@ class PhoneMqttRelay {
   void sendCommand(String query) {
     if (!_connected || _socket == null) return;
     _publish('kidstvguard/$roomCode/cmd', utf8.encode(query));
+  }
+
+  void sendWebRtcSignal(String subtopic, String jsonPayload) {
+    if (!_connected || _socket == null) return;
+    _publish('kidstvguard/$roomCode/webrtc/$subtopic', utf8.encode(jsonPayload));
   }
 
   Future<void> _connectLoop() async {
@@ -100,6 +107,8 @@ class PhoneMqttRelay {
                   s.add(_buildSubscribePacket(1, 'kidstvguard/$roomCode/frame'));
                   s.add(_buildSubscribePacket(2, 'kidstvguard/$roomCode/status'));
                   s.add(_buildSubscribePacket(3, 'kidstvguard/$roomCode/audio'));
+                  s.add(_buildSubscribePacket(4, 'kidstvguard/$roomCode/webrtc/offer'));
+                  s.add(_buildSubscribePacket(5, 'kidstvguard/$roomCode/webrtc/ice/tv'));
                   _pingTimer?.cancel();
                   _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
                     if (_connected && _socket != null) {
@@ -126,6 +135,10 @@ class PhoneMqttRelay {
                     onStatusJson(utf8.decode(body));
                   } else if (topic.endsWith('/audio')) {
                     onAudio?.call(body);
+                  } else if (topic.endsWith('/webrtc/offer')) {
+                    onWebRtcSignal?.call('offer', utf8.decode(body));
+                  } else if (topic.endsWith('/webrtc/ice/tv')) {
+                    onWebRtcSignal?.call('ice', utf8.decode(body));
                   }
                 }
               }
