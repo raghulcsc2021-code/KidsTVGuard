@@ -77,7 +77,9 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
 
   String _deviceName = 'Android TV';
   String _eyeStrainRisk = 'LOW';
-  String _geminiModel = 'gemini-2.5-flash';
+  String _streamQuality = 'Auto';
+  final GeminiHeliumAgent _geminiAgent = GeminiHeliumAgent();
+  String _geminiModel = 'gemini-helium';
   bool _geminiBusy = false;
   String _geminiReply = 'Save Gemini API key, then tap Analyze.';
 
