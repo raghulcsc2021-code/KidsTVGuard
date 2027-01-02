@@ -6,7 +6,9 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'gemini_agent.dart';
 import 'mqtt_relay.dart';
+import 'premium_features_page.dart';
 
 
 class DiscoveredTv {
@@ -944,6 +946,28 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
                                       : 'Connecting...'),
                               style: const TextStyle(fontSize: 12, color: Color(0xFFCBD5E1)),
                             ),
+                          ),
+                          PopupMenuButton<String>(
+                            tooltip: 'Stream Quality',
+                            initialValue: _streamQuality,
+                            icon: const Icon(Icons.settings, size: 19),
+                            onSelected: (q) => setState(() => _streamQuality = q),
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(value: 'Auto', child: Text('Auto')),
+                              PopupMenuItem(value: '360p', child: Text('360p (Data Saver)')),
+                              PopupMenuItem(value: '480p', child: Text('480p (Standard)')),
+                              PopupMenuItem(value: '720p', child: Text('720p (HD)')),
+                            ],
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: '50 Premium Features',
+                            onPressed: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(builder: (_) => const PremiumFeaturesPage()),
+                              );
+                            },
+                            icon: const Icon(Icons.auto_awesome, size: 20, color: Color(0xFFFBBF24)),
                           ),
                           IconButton(
                             visualDensity: VisualDensity.compact,
