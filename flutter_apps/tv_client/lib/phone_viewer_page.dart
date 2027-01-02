@@ -310,7 +310,7 @@ class _PhoneViewerHomePageState extends State<PhoneViewerHomePage> {
   }
 
   Future<void> _startAudio() async {
-    if (!_connected || !_audioEnabled || _useRelayMode) return;
+    if (!_connected || !_audioEnabled) return;
     try {
       _audioStarted = true;
       await _nativeChannel.invokeMethod('startAudio', {
